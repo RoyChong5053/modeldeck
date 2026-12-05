@@ -36,6 +36,10 @@
 - [ ] 调度器 P0 安全修复（真实 free 显存 / 悲观未知 / 启动预留 / 驱逐后等显存）
 - [ ] L1/L2/L3 资源分级模型（tier + 并发上限 + 独占 + 物理余量）
 - [ ] FIFO 排队队列 + `/api/queue` 可观测
+- [ ] 评审 A · 正确性：`waitProc` 写回竞争 / `httpapi` cfg 无锁读 / `deckAlive` 误杀 → 见 10.5-A
+- [ ] 评审 B · 性能：status 复用 GPU 采样 / sampleOnce 单次扫 `/proc` / WebUI 隐藏暂停轮询 → 见 10.5-B
+- [ ] 评审 C · 工程：sched/proxy 单测 + CI / innerHTML 转义 / module 路径与版本注入 → 见 10.5-C
+- [ ] （挂起 · 2026-12-06 决定）安全加固：测试期维持简单 token 现状，正式部署前再议 → 见 10.5-D
 
 ### WebUI 验证
 
@@ -252,7 +256,9 @@ model 解析顺序：`X-Deck-Model` 头 → `?model=` → JSON body 的 `model` 
 
 ## 10. 下一步（恢复上下文后从这里继续）
 
-P0/P1 全部完成；WebUI 移动端重构 + 主机身份 + systemd 部署已落地，冒烟 39/39。
+P0/P1 全部完成；WebUI 移动端重构 + 主机身份 + systemd 部署已落地，冒烟 73/73。
+2026-12-06 做了一次全量静态代码评审，发现与修复批次见 10.5（A 正确性 → B 性能 → C 工程质量；
+D 安全加固经决定挂起）。
 
 ### 10.1 调度器 P0 安全修复（治本机 8GB 卡 OOM 风险）
 
@@ -298,5 +304,77 @@ entries:
 - 真机再补 GPU chat（12888）+ CPU rerank（11437），验证 VRAM 预算驱逐与 CPU/GPU 共存。
 - job 模式、旧端口 shim、多设备 agent（d3180 Kokoro / lgv35）。
 
+### 10.5 代码评审发现（2026-12-06 静态评审）
+
+> 评审范围：全部 Go 代码 + WebUI + 部署脚本（本机 Go 工具链不可用，未跑 vet/test，纯静态阅读）。
+> 按 A（正确性）→ B（性能）→ C（工程质量）顺序修；D（安全）经决定**挂起**，见下。
+
+#### A. 正确性（建议先修）
+
+- **A1 数据竞争：`waitProc` 原地写回 `Entry.Resources`**（`runtime/supervisor.go` 约 319-328 行）。
+  进程退出时把实测峰值直接写进共享的 `*config.Entry`，而该指针同时被 registry 发给请求处理方、
+  被 `sched.entryVRAM/entryRAM` 读取、被 `config.Save` 序列化，全程无同步；且读 `rt.Entry` 本身
+  未持 `rt.mu`（`EnsureRuntime` 会在锁下换指针）。与已修的 setTTL 竞争同类。
+  → 实测峰值只存 Runtime 的 atomic 字段，调度器读 Runtime 而非 `Entry.Resources`；
+  「写回 YAML」改为 httpapi 锁内 clone→改→Save 的显式持久化步骤。
+- **A2 `httpapi` 对 `s.cfg` 的无锁读**（`httpapi/server.go`）。`authorized()` 读 `Server.Token`、
+  `statusPayload` 读 Budgets/Server，而 `reloadConfig`/`commitEntriesRaw` 在 `s.mu` 下整体替换
+  这些字段——读写两侧不在同一把锁的保护范围内。
+  → cfg 换成 `atomic.Pointer[config.Config]` 快照（读侧永远拿不可变快照），或所有读路径统一
+  走 `s.mu.RLock()`。
+- **A3 `deckAlive` 启发式太弱**（`runtime/supervisor.go` 约 673-683 行）。靠 cmdline 是否含
+  `"deck"` 判断旧 deck 存活；二进制改名或 cmdline 特例时，**活着的 deck 的模型会被孤儿清理
+  SIGKILL**。→ 只检查 `/proc/<pid>` 存在性（必要时比对进程启动时间）。
+
+#### B. 性能（小改动，多设备体验收益明显）
+
+- **B1 `/api/status` 每次轮询 fork 2 个 `nvidia-smi`**（`httpapi/server.go` `hostPayload` →
+  `runtime.ReadGPU`）。WebUI 每标签页 2s 轮询；`ReadGPU` 与 `sampleLoop` 共用 `gpuMu` 串行，
+  NVML 初始化约 50-200ms/次——5 个标签页时每 2s 十几个子进程，status 响应本身可能被拖慢。
+  → `hostPayload` 复用 `s.sup.GPU()`（atomic 缓存路径），或给 `ReadGPU` 加 1-2s TTL 缓存。
+- **B2 `sampleOnce` 对每个运行中 entry 全量扫 `/proc`**（`groupPIDs`）。每 2s
+  O(进程数 × entry 数) 次文件读。→ 每 tick 只扫一次 `/proc`，建 pgid→pids 映射供所有
+  runtime 共用。
+- **B3 WebUI 标签页隐藏时仍全速轮询**（`web/static/app.js` 末尾 `setInterval(refresh, 2000)`）。
+  不检查 `document.hidden`——6 设备 + 手机屏幕场景白耗电。→ 监听 `visibilitychange` 暂停/恢复。
+- **B4（低优先）proxy JSON 路径整body读入内存**（32MB 上限）；`rewriteModel` 全量 re-marshal
+  （丢键序 + 内存翻倍）。仅 `upstream_model` 设置时发生，本地工具影响小。
+  → 可改为仅在需要改写时解析；提取路径可用流式 `json.Decoder` 只读前几 KB。
+- **B5 「FIFO 队列」名不副实**（`sched.go` `waitCh` 广播唤醒）：所有等待者惊群抢锁、无公平性，
+  README 的 "FIFO queue" 描述与实现不符。→ 与 10.3 的 ticket 队列合并做；先做的话至少改 README 措辞。
+
+#### C. 工程质量
+
+- **C1 测试薄、无 CI**。单测只有 `merge_test.go`/`scan_test.go`；最有价值的纯逻辑
+  （`sched.planLocked/pickVictim`、`proxy.extractModel/rewriteModel`、supervisor 状态机）
+  无 Go 测试，只有手跑 smoke.sh。仓库无 `.github/`。
+  → 给调度规划逻辑补表驱动单测 + GitHub Actions（gofmt / vet / test / smoke）。
+- **C2 WebUI `innerHTML` 未转义**（`app.js` `updateRow`/`renderOps`/`renderScan`）。
+  entry 的 name/aliases/id 直接拼进 HTML；token 共享时一人改名即可向所有打开面板的人注入 HTML。
+  → 加 `esc()` helper 或改 textContent；顺带：`renderOps`/`renderDashboard` 每 2s 整体重建
+  innerHTML，hover/title 提示会闪。
+- **C3 打包与杂项**：
+  - `module modeldeck` → `github.com/RoyChong5053/modeldeck`（README 已指向该仓库，改完可 `go install`）；
+  - `version.Version` 硬编码 "0.2.0" → `update_build.sh` 用 `-ldflags -X` 注入 `git describe`；
+  - `proxy.Service.cfg` 字段从未使用（死代码）；
+  - `httpapi/server.go` `entryConfig` 函数签名与函数体挤同一行（gofmt 会抓；需在能跑 Go 的机器上
+    执行一次 `./update_build.sh`）；
+  - SSE 日志流无心跳注释，经反代时空闲连接可能被掐；
+  - 每次启动 `lf.Truncate(0)` 清空日志文件，历史丢失 → 可考虑 append + 简单轮转。
+
+#### D. 安全加固（挂起 · 2026-12-06 决定）
+
+> **决定：测试期项目不引入配对成本，维持现状（WebUI 已有简单 token 保护即可），正式对外/多用户
+> 场景前再考虑加强。** 以下为评审发现，留档备用，暂不动工：
+
+- 默认监听 `0.0.0.0:12688` + 空 token 时 `/api` 全开放；而 `POST /api/entries/{id}/yaml`
+  可设置 `stop.hook`（`sh -c` 任意命令）与任意 script 路径 → 同网段任何人可以 deck 用户身份
+  执行命令。
+- `?token=` 会留在浏览器历史、访问日志、Referer；token 比较非恒定时间。
+- 若日后加强，候选方案：首跑自动生成 token（`deck token --write` 机制已有，可并入 `deck init`）、
+  默认只绑 `127.0.0.1`（0.0.0.0 需显式 opt-in）、`subtle.ConstantTimeCompare`。
+- 注意：§2 决策表与 §1 仍写「默认 bind 127.0.0.1」，与当前代码（`Normalize()` 默认
+  `0.0.0.0:12688`，commit b75d0a3 起）不一致——定位思考时一并定夺。
+
 回归方式：`./update_build.sh` 后用临时配置副本跑
-`./deck serve -config <临时配置> &` + `bash testdata/smoke.sh`（当前 39/39）。
+`./deck serve -config <临时配置> &` + `bash testdata/smoke.sh`（当前 73/73）。
