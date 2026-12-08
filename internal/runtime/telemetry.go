@@ -2,11 +2,14 @@ package runtime
 
 import (
 	"bufio"
+	"context"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // MemAvailableMB reads MemAvailable from /proc/meminfo, in MB.
@@ -254,6 +257,98 @@ func cpuTimes() (idle, total uint64, ok bool) {
 	return 0, 0, false
 }
 
+// androidCPUUsage asks top for its aggregate CPU line. Android app sandboxes
+// sometimes deny /proc/stat (or return a per-app view) while top still reports
+// the real system-wide numbers.
+func androidCPUUsage() float64 {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "top", "-n", "1", "-b").Output()
+	if err != nil {
+		return sampleCPUUsage()
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.Contains(line, "%cpu") || !strings.Contains(line, "%idle") {
+			continue
+		}
+		var total, idle, iow float64
+		for _, f := range strings.Fields(line) {
+			switch {
+			case strings.HasSuffix(f, "%cpu"):
+				total, _ = strconv.ParseFloat(strings.TrimSuffix(f, "%cpu"), 64)
+			case strings.HasSuffix(f, "%idle"):
+				idle, _ = strconv.ParseFloat(strings.TrimSuffix(f, "%idle"), 64)
+			case strings.HasSuffix(f, "%iow"):
+				iow, _ = strconv.ParseFloat(strings.TrimSuffix(f, "%iow"), 64)
+			}
+		}
+		if total > 0 {
+			busy := (total - idle - iow) * 100 / total
+			if busy < 0 {
+				busy = 0
+			} else if busy > 100 {
+				busy = 100
+			}
+			return busy
+		}
+	}
+	return sampleCPUUsage()
+}
+
+// androidCPUUsageFromHelper reads the usage percentage published by the root
+// helper script (/data/local/tmp/cpu-stat.sh). The Termux app sandbox cannot
+// read /proc/stat, so the helper samples it as root and exposes the result in
+// a world-readable file.
+func androidCPUUsageFromHelper() (float64, bool) {
+	b, err := os.ReadFile("/data/local/tmp/modeldeck-cpu")
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
+	if err != nil || v < 0 || v > 100 {
+		return 0, false
+	}
+	return v, true
+}
+
+func cpuUsage() float64 {
+	if runtime.GOOS == "android" {
+		if v, ok := androidCPUUsageFromHelper(); ok {
+			return v
+		}
+		return androidCPUUsage()
+	}
+	return sampleCPUUsage()
+}
+
+// load1 returns the 1-minute load average. The Termux app sandbox denies
+// /proc/loadavg, but uptime prints the same values.
+func load1() float64 {
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		fields := strings.Fields(string(b))
+		if len(fields) > 0 {
+			v, _ := strconv.ParseFloat(fields[0], 64)
+			return v
+		}
+	}
+	if runtime.GOOS == "android" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "uptime").Output()
+		if err == nil {
+			s := string(out)
+			if i := strings.Index(s, "load average:"); i >= 0 {
+				fields := strings.Fields(s[i+len("load average:"):])
+				if len(fields) > 0 {
+					v, _ := strconv.ParseFloat(strings.TrimSuffix(fields[0], ","), 64)
+					return v
+				}
+			}
+		}
+	}
+	return 0
+}
+
 // MemInfo describes host memory.
 type MemInfo struct {
 	TotalMB     int64 `json:"total_mb"`
@@ -312,13 +407,8 @@ func ReadCPU() CPUInfo {
 	if out.Model == "" {
 		out.Model = "unknown CPU"
 	}
-	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
-		fields := strings.Fields(string(b))
-		if len(fields) > 0 {
-			out.Load1, _ = strconv.ParseFloat(fields[0], 64)
-		}
-	}
-	out.Usage = sampleCPUUsage()
+	out.Load1 = load1()
+	out.Usage = cpuUsage()
 	return out
 }
 
