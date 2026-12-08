@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +30,7 @@ import (
 )
 
 func main() {
+	normalizeAndroidArgs()
 	args := os.Args[1:]
 	cfgPath := defaultConfigPath()
 	keep := false
@@ -90,6 +92,29 @@ func main() {
 		usage()
 		os.Exit(2)
 	}
+}
+
+// normalizeAndroidArgs drops the extra absolute executable path that Termux
+// leaves at argv[1] on some Android versions. termux-exec launches dynamic
+// binaries as "/system/bin/linker64 <absolute-path> <args...>", and the
+// Android linker does not shift argv for Go programs the way it does for C
+// programs. Without this, every deck subcommand looks like an unknown command
+// whose name is the binary path.
+func normalizeAndroidArgs() {
+	if goruntime.GOOS != "android" || len(os.Args) < 2 {
+		return
+	}
+	extra := os.Args[1]
+	if !filepath.IsAbs(extra) {
+		return
+	}
+	if filepath.Base(extra) != filepath.Base(os.Args[0]) {
+		return
+	}
+	if st, err := os.Stat(extra); err != nil || st.IsDir() {
+		return
+	}
+	os.Args = append(os.Args[:1], os.Args[2:]...)
 }
 
 func usage() {

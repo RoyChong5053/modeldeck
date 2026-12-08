@@ -236,6 +236,7 @@ func (s *Server) hostPayload(remoteAddr string) map[string]any {
 			"model": cpu.Model,
 			"cores": cpu.Cores,
 			"load1": cpu.Load1,
+			"usage": cpu.Usage,
 		},
 		"mem": map[string]any{
 			"total_mb":     mem.TotalMB,
@@ -448,7 +449,8 @@ func (s *Server) entryConfigPayload(e *config.Entry) entryConfigResp {
 // entryConfig reads (GET) or edits (POST) the fields of one entry. Editing
 // the start script here and pressing Start in the same screen is the fastest
 // way to try a new model without touching a YAML file.
-func (s *Server) entryConfig(w http.ResponseWriter, r *http.Request, id string) {	e, ok := s.reg.ByID(id)
+func (s *Server) entryConfig(w http.ResponseWriter, r *http.Request, id string) {
+	e, ok := s.reg.ByID(id)
 	if !ok {
 		writeAPIErr(w, http.StatusNotFound, "unknown entry "+id)
 		return

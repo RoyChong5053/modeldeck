@@ -174,6 +174,84 @@ type CPUInfo struct {
 	Model string  `json:"model"`
 	Cores int     `json:"cores"`
 	Load1 float64 `json:"load1"`
+	// Usage is the share of CPU time that was busy between the previous and
+	// the current sample, in percent. Unlike Load1 it is not scaled by the
+	// core count: 100 means every core was saturated. On Android the load
+	// average counts uninterruptible tasks too, so it is a poor utilisation
+	// signal and the WebUI prefers this value.
+	Usage float64 `json:"usage"`
+}
+
+var (
+	cpuUsageMu   sync.Mutex
+	cpuLastTotal uint64
+	cpuLastIdle  uint64
+	cpuLastUsage float64
+)
+
+// sampleCPUUsage returns the busy share of all cores since the previous call.
+// The first call has no baseline and returns 0; the WebUI polls every couple
+// of seconds, so the next call is accurate.
+func sampleCPUUsage() float64 {
+	cpuUsageMu.Lock()
+	defer cpuUsageMu.Unlock()
+
+	idle, total, ok := cpuTimes()
+	if !ok || total == 0 {
+		return cpuLastUsage
+	}
+	if cpuLastTotal == 0 || total < cpuLastTotal || idle < cpuLastIdle {
+		// first sample, or the counters wrapped / were reset
+		cpuLastTotal, cpuLastIdle = total, idle
+		return cpuLastUsage
+	}
+	dTotal := total - cpuLastTotal
+	dIdle := idle - cpuLastIdle
+	cpuLastTotal, cpuLastIdle = total, idle
+	if dTotal == 0 {
+		return cpuLastUsage
+	}
+	busy := float64(dTotal-dIdle) * 100 / float64(dTotal)
+	if busy < 0 {
+		busy = 0
+	} else if busy > 100 {
+		busy = 100
+	}
+	cpuLastUsage = busy
+	return cpuLastUsage
+}
+
+// cpuTimes reads the aggregate "cpu" line of /proc/stat and returns the idle
+// (idle+iowait) and total jiffies. iowait counts as idle because a core waiting
+// on disk is not running anything.
+func cpuTimes() (idle, total uint64, ok bool) {
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "cpu ") {
+			continue
+		}
+		fields := strings.Fields(line)[1:]
+		if len(fields) < 5 {
+			return 0, 0, false
+		}
+		vals := make([]uint64, 0, len(fields))
+		for _, f := range fields {
+			v, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				return 0, 0, false
+			}
+			vals = append(vals, v)
+		}
+		for _, v := range vals {
+			total += v
+		}
+		idle = vals[3] + vals[4] // idle + iowait
+		return idle, total, true
+	}
+	return 0, 0, false
 }
 
 // MemInfo describes host memory.
@@ -195,9 +273,11 @@ type HostInfo struct {
 	Version  string   `json:"version"`
 }
 
-// ReadCPU reads the CPU model, core count and 1-minute load average.
+// ReadCPU reads the CPU model, core count, 1-minute load average and the
+// utilisation sampled since the previous call.
 func ReadCPU() CPUInfo {
 	out := CPUInfo{}
+	var hardware string
 	b, err := os.ReadFile("/proc/cpuinfo")
 	if err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
@@ -207,8 +287,25 @@ func ReadCPU() CPUInfo {
 				if i := strings.Index(line, ":"); i >= 0 {
 					out.Model = strings.TrimSpace(line[i+1:])
 				}
+			case hardware == "" && strings.HasPrefix(line, "Hardware"):
+				if i := strings.Index(line, ":"); i >= 0 {
+					hardware = strings.TrimSpace(line[i+1:])
+				}
 			case strings.HasPrefix(line, "processor"):
 				out.Cores++
+			}
+		}
+	}
+	if out.Model == "" {
+		// Android ARM kernels expose the SoC through "Hardware" or getprop
+		// instead of the x86 "model name" field.
+		out.Model = hardware
+	}
+	if out.Model == "" {
+		for _, prop := range []string{"ro.soc.model", "ro.board.platform", "ro.hardware"} {
+			if v := androidProp(prop); v != "" {
+				out.Model = v
+				break
 			}
 		}
 	}
@@ -221,7 +318,18 @@ func ReadCPU() CPUInfo {
 			out.Load1, _ = strconv.ParseFloat(fields[0], 64)
 		}
 	}
+	out.Usage = sampleCPUUsage()
 	return out
+}
+
+// androidProp reads an Android system property, returning "" when getprop is
+// unavailable or the property is unset.
+func androidProp(name string) string {
+	out, err := exec.Command("getprop", name).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // ReadMem reads total/available/used memory in MB.

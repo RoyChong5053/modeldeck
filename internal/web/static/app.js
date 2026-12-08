@@ -274,9 +274,13 @@ function renderDashboard(host, budgets, entries) {
 
   const gpuHeat = g.ok ? (g.used_mb > g.total_mb * 0.9 ? "hot" : (g.used_mb > g.total_mb * 0.75 ? "warm" : "")) : "";
   const memHeat = m.total_mb ? (m.available_mb / m.total_mb < 0.1 ? "hot" : "") : "";
-  // the load average says how many runnable threads there are; divided by the
-  // core count that is the share of the machine that is busy
-  const cpuPct = c.cores ? Math.min(100, ((c.load1 || 0) / c.cores) * 100) : 0;
+  // Prefer the sampled utilisation (busy share of all cores) over the load
+  // average: on Android the load average also counts uninterruptible tasks,
+  // so dividing it by the core count can pin the gauge at 100% on an idle
+  // phone. Fall back to the load-derived estimate if usage is missing.
+  const cpuPct = (typeof c.usage === "number" && c.usage >= 0)
+    ? Math.min(100, c.usage)
+    : (c.cores ? Math.min(100, ((c.load1 || 0) / c.cores) * 100) : 0);
   const cpuHeat = cpuPct > 85 ? "hot" : (cpuPct > 65 ? "warm" : "");
 
   // The addresses other machines can open. With a wildcard bind this is every
@@ -290,7 +294,7 @@ function renderDashboard(host, budgets, entries) {
   const strip = [
     `<span class="s"><b>Host</b>${short(name, 16)}${showLabel ? " · " + short(h.label, 12) : ""}</span>`,
     g.ok ? `<span class="s ${gpuHeat}"><b>GPU</b>${fmtMB(g.used_mb)}/${fmtMB(g.total_mb)} · ${g.util_pct || 0}%</span>` : "",
-    `<span class="s ${cpuHeat}"><b>CPU</b>${(c.load1 || 0).toFixed(2)} · ${c.cores || "?"} cores</span>`,
+    `<span class="s ${cpuHeat}"><b>CPU</b>${Math.round(cpuPct)}% · load ${(c.load1 || 0).toFixed(2)} · ${c.cores || "?"} cores</span>`,
     `<span class="s ${memHeat}"><b>RAM</b>${fmtMB(m.used_mb)}/${fmtMB(m.total_mb)}</span>`,
     `<span class="s"><b>Models</b>${online} online</span>`,
     `<span class="s"><b>Reserve</b>${fmtMB(b.vram_reserve_mb)} VRAM</span>`,
@@ -317,7 +321,7 @@ function renderDashboard(host, budgets, entries) {
   }
 
   cards.push(kv("CPU", short(c.model || "?", 20), {
-    sub: `${c.cores || "?"} cores · load ${(c.load1 || 0).toFixed(2)} (${Math.round(cpuPct)}%)`,
+    sub: `${c.cores || "?"} cores · ${Math.round(cpuPct)}% · load ${(c.load1 || 0).toFixed(2)}`,
     pct: cpuPct,
     heat: cpuHeat,
     title: c.model || "",

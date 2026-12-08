@@ -250,6 +250,7 @@ stop_deck() {
 }
 
 show_status() {
+  ensure_env
   local url
   url="$(health_url)"
   if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then

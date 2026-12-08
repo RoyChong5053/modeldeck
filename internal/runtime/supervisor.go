@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,8 +240,22 @@ func (s *Supervisor) Start(ctx context.Context, e *config.Entry) (*Runtime, erro
 	return rt, nil
 }
 
+// commandForEntry builds the process for an entry. On Android, Go's os/exec
+// calls execve directly, which bypasses termux-exec's LD_PRELOAD wrapper and
+// makes app-private scripts/binaries fail with EACCES. Going through the
+// system shell gives termux-exec a libc exec to intercept; the shell then
+// replaces itself with the real process, so the pid and process group stay
+// the same.
+func commandForEntry(e *config.Entry) *exec.Cmd {
+	if goruntime.GOOS == "android" {
+		args := append([]string{"-c", `exec "$0" "$@"`, e.Script}, e.Args...)
+		return exec.Command("/system/bin/sh", args...)
+	}
+	return exec.Command(e.Script, e.Args...)
+}
+
 func (s *Supervisor) spawn(e *config.Entry, rt *Runtime) error {
-	cmd := exec.Command(e.Script, e.Args...)
+	cmd := commandForEntry(e)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if e.Cwd != "" {
 		cmd.Dir = e.Cwd
@@ -520,7 +535,11 @@ func (s *Supervisor) StopWithGrace(id string, grace time.Duration) error {
 	s.notify(id)
 
 	if hook != "" {
-		c := exec.Command("sh", "-c", hook)
+		shell := "sh"
+		if goruntime.GOOS == "android" {
+			shell = "/system/bin/sh"
+		}
+		c := exec.Command(shell, "-c", hook)
 		c.Env = append(os.Environ(),
 			"DECK_ENTRY="+id,
 			"DECK_PORT="+strconv.Itoa(rt.Entry.Port),
