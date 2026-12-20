@@ -193,7 +193,9 @@ Three layers, all UI/API-configurable:
 When a request needs memory that a *busy* entry holds, the request **waits** (FIFO queue
 up to `queue_timeout`) instead of interrupting the in-flight request. Only idle, evictable
 entries are evicted — a locked one only after the ordinary idle models are gone.
-`on_no_fit: reject` returns `503` immediately instead.
+`on_no_fit: reject` returns `503` immediately instead. Both can be overridden per entry
+(`on_no_fit: reject` for one model that should fall back quickly to another upstream) and
+`evict_others: false` keeps an entry from evicting other models to make room for itself.
 
 `budgets.serialize_unknown_gpu` (default `true`) keeps two GPU entries whose memory has not
 been measured from starting together, so a first run cannot over-commit a small card. Once a
@@ -317,7 +319,7 @@ entries:
     ttl
     placement: gpu|cpu|hybrid
     resources: { vram_mb, ram_mb }, manual_resources
-    exclusive, evictable, pinned, priority, together_with, mutex_with, tags
+    exclusive, evictable, evict_others, on_no_fit, pinned, priority, together_with, mutex_with, tags
     stop: { grace_s, hook }
 ```
 

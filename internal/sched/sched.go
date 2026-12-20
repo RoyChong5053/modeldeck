@@ -83,7 +83,11 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 
 		victims, ok, reason := s.planLocked(e)
 		if !ok {
-			if s.cfg.Budgets.OnNoFit == "reject" {
+			onNoFit := s.cfg.Budgets.OnNoFit
+			if e.OnNoFit != "" {
+				onNoFit = e.OnNoFit
+			}
+			if onNoFit == "reject" {
 				s.mu.Unlock()
 				return nil, &NoFitError{Reason: reason}
 			}
@@ -398,6 +402,9 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 }
 
 func (s *Scheduler) pickVictim(occ []occupant, victim map[string]bool, e *config.Entry) (occupant, bool) {
+	if !e.EvictOthersOK() {
+		return occupant{}, false
+	}
 	var cands []occupant
 	for _, o := range occ {
 		if victim[o.id] || o.id == e.ID {

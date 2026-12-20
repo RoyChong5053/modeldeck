@@ -94,6 +94,8 @@ type Entry struct {
 	ManualRes     bool      `yaml:"manual_resources,omitempty"`
 	Exclusive     bool      `yaml:"exclusive,omitempty"`
 	Evictable     *bool     `yaml:"evictable,omitempty"`
+	EvictOthers   *bool     `yaml:"evict_others,omitempty"`
+	OnNoFit       string    `yaml:"on_no_fit,omitempty"`
 	Pinned        bool      `yaml:"pinned,omitempty"`
 	Priority      int       `yaml:"priority,omitempty"`
 	TogetherWith  []string  `yaml:"together_with,omitempty"`
@@ -124,6 +126,12 @@ func (e *Entry) BaseURL() string {
 // EvictableOK reports whether the entry may be evicted (default true).
 func (e *Entry) EvictableOK() bool {
 	return e.Evictable == nil || *e.Evictable
+}
+
+// EvictOthersOK reports whether this entry may evict other idle entries to
+// make room for itself (default true).
+func (e *Entry) EvictOthersOK() bool {
+	return e.EvictOthers == nil || *e.EvictOthers
 }
 
 // TTLSeconds resolves the effective idle TTL. 0 means "never unload".
@@ -309,6 +317,11 @@ func (c *Config) Validate() error {
 		if e.TTL != nil && *e.TTL < 0 {
 			return fmt.Errorf("entry %q: ttl must be >= 0", e.ID)
 		}
+		switch e.OnNoFit {
+		case "", "queue", "reject":
+		default:
+			return fmt.Errorf("entry %q: on_no_fit must be queue or reject, got %q", e.ID, e.OnNoFit)
+		}
 		models := append([]string{e.ID}, e.Aliases...)
 		for _, m := range models {
 			if m == "" {
@@ -363,6 +376,10 @@ func (e *Entry) Clone() *Entry {
 	if e.Evictable != nil {
 		v := *e.Evictable
 		c.Evictable = &v
+	}
+	if e.EvictOthers != nil {
+		v := *e.EvictOthers
+		c.EvictOthers = &v
 	}
 	return &c
 }
