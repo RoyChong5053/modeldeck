@@ -10,7 +10,7 @@
 
 | 设备 | ssh 别名 | 地址 | hostname | label | 平台 | 启动方式 | 仓库路径 |
 |---|---|---|---|---|---|---|---|
-| 主力机 | — | 192.168.10.1(网线) / 192.168.100.200(wifi) | cachyos-LOQ | 主力机 | Linux/systemd | **systemd 用户服务** | `~/mycode/modeldeck` |
+| 主力机 | — | 192.168.10.1(网线) / 192.168.100.200(wifi) | cachyos-LOQ | 主力机 | Linux/systemd | **systemd 用户服务** | `~/app/modeldeck` |
 | m64 | `m64` | 192.168.10.2(网线) / 192.168.100.78(wifi) | Dell-M6400 | m64 | Linux/systemd | systemd 用户服务 | `~/modeldeck` |
 | d3180 | `d3180` | 192.168.100.38 | kali | d3180 | Linux/systemd | systemd 用户服务 | `~/modeldeck` |
 | lgv35 | `lgv35` | 192.168.100.17 | LGV35 | lgv35 | Android/Termux | `start-termux.sh` | `~/modeldeck` |
@@ -32,7 +32,7 @@
 
 | 设备 | 令牌文件 |
 |---|---|
-| 主力机 | `~/mycode/modeldeck/.env` |
+| 主力机 | `~/app/modeldeck/.env` |
 | m64 / d3180 | `~/modeldeck/.env` |
 | lgv35 / mate10 / gt20 | `~/modeldeck/.env` |
 
@@ -49,8 +49,8 @@ DECK_TOKEN=deck-515c6733b75278fd81a61a3467598ae3
 ```sh
 cat ~/modeldeck/.env                          # 查
 ./start-termux.sh token                       # Termux：查（含 one-api 渠道配置）
-cd ~/mycode/modeldeck && ./deck token          # 任意平台：查
-cd ~/mycode/modeldeck && ./deck token --write  # 补建 .env（没有就生成一个）
+cd ~/app/modeldeck && ./deck token          # 任意平台：查
+cd ~/app/modeldeck && ./deck token --write  # 补建 .env（没有就生成一个）
 ```
 
 > `.env` 已在 `.gitignore` 里，仓库只留 `.env.example`。
@@ -138,7 +138,7 @@ grep -oP 'DECK_TOKEN=\K\S+' ~/modeldeck/.env
 **不用翻文件**，一条命令全给你：
 
 ```sh
-cd ~/mycode/modeldeck && ./deck token
+cd ~/app/modeldeck && ./deck token
 ```
 
 ```

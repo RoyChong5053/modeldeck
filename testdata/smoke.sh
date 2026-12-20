@@ -230,7 +230,7 @@ sleep 0.3
 
 # 22. entry config: read it back
 cfgjson=$(curl -s "$BASE/api/entries/alpha/config")
-[ "$(jget "$cfgjson" "d['script']")" = "/home/roychong/mycode/modeldeck/testdata/fake_server.py" ]
+[ "$(jget "$cfgjson" "d['script']")" = "/home/roychong/app/modeldeck/testdata/fake_server.py" ]
 ck "GET /api/entries/<id>/config returns the script" $?
 [ "$(jget "$cfgjson" "d['port']")" = "21001" ]; ck "entry config returns the port" $?
 
