@@ -84,6 +84,62 @@ func TestValidatedByScriptMtime(t *testing.T) {
 	}
 }
 
+// A record from the pre-anon VmRSS era keeps its VRAM half (nvidia-smi
+// per-PID, unaffected by mmap) but must not carry the phantom RAM number
+// into planning: mmap'd weight files inflated it ~20x on qwen4-35b-a3b and
+// made the model unstartable on a machine with plenty of RAM.
+func TestValidatedDropsPreAnonRAM(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	script := filepath.Join(dir, "model.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mtime := modTime(t, script)
+
+	path := filepath.Join(dir, "measurements.json")
+	s := Load(path)
+	// Old-era record: no Metric field, VmRSS-inflated RAM.
+	s.Update("qwen4", Entry{VRAMMB: 7214, RAMMB: 22909, ScriptMtime: mtime, At: time.Now()})
+
+	rec, ok := s.Validated("qwen4", script)
+	if !ok {
+		t.Fatal("script-validated record must resolve")
+	}
+	if rec.VRAMMB != 7214 {
+		t.Fatalf("VRAM half must survive migration, got %d", rec.VRAMMB)
+	}
+	if rec.RAMMB != 0 {
+		t.Fatalf("pre-anon RAM must be dropped, got %d", rec.RAMMB)
+	}
+	// The stored record itself is untouched until re-measured.
+	got, _ := s.Get("qwen4")
+	if got.RAMMB != 22909 {
+		t.Fatalf("Get must return the raw record, got %d", got.RAMMB)
+	}
+}
+
+func TestValidatedKeepsCurrentMetricRAM(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	script := filepath.Join(dir, "model.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mtime := modTime(t, script)
+
+	path := filepath.Join(dir, "measurements.json")
+	s := Load(path)
+	s.Update("e", Entry{VRAMMB: 100, RAMMB: 900, ScriptMtime: mtime, Metric: CurrentMetric, At: time.Now()})
+
+	rec, ok := s.Validated("e", script)
+	if !ok || rec.RAMMB != 900 {
+		t.Fatalf("current-metric RAM must pass through, got %+v ok=%v", rec, ok)
+	}
+}
+
 func TestFlushWritesOnlyWhenDirty(t *testing.T) {
 	t.Parallel()
 

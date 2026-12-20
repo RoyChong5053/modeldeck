@@ -392,17 +392,22 @@ func (s *Supervisor) recordMeasured(rt *Runtime, force bool) {
 		return
 	}
 	prev, ok := s.meas.Get(rt.Entry.ID)
+	// Throttling and the historical-maximum ratchet only make sense within
+	// one metric: a record from the old VmRSS era carries a phantom RAM
+	// number (mmap'd weight files) that must be replaced, not inherited.
+	sameMetric := ok && prev.Metric == measure.CurrentMetric
 	const stepMB = 128
-	if !force && ok && peakV <= prev.VRAMMB+stepMB && peakR <= prev.RAMMB+stepMB {
+	if !force && sameMetric && peakV <= prev.VRAMMB+stepMB && peakR <= prev.RAMMB+stepMB {
 		return // nothing grew meaningfully since the last record
 	}
 	rec := measure.Entry{
 		VRAMMB:      peakV,
 		RAMMB:       peakR,
 		ScriptMtime: rt.scriptMtime.Load(),
+		Metric:      measure.CurrentMetric,
 		At:          time.Now(),
 	}
-	if ok {
+	if sameMetric {
 		if prev.VRAMMB > rec.VRAMMB {
 			rec.VRAMMB = prev.VRAMMB
 		}

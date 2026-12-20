@@ -17,11 +17,19 @@ import (
 	"time"
 )
 
+// CurrentMetric versions the RAM sampling metric. "anon-v1" records
+// RssAnon+RssShmem — the memory a model actually puts under pressure.
+// Records from the old VmRSS era overstate mmap'd models (weight files are
+// reclaimable cache, not pressure: qwen4-35b-a3b showed 22.9GB "peak RAM"
+// for a model whose anonymous footprint is ~1GB) and must not plan budgets.
+const CurrentMetric = "anon-v1"
+
 // Entry is one entry's recorded footprint.
 type Entry struct {
 	VRAMMB      int64     `json:"vram_mb"`
 	RAMMB       int64     `json:"ram_mb"`
-	ScriptMtime int64     `json:"script_mtime"` // unix seconds; script mtime when measured
+	ScriptMtime int64     `json:"script_mtime"`   // unix seconds; script mtime when measured
+	Metric      string    `json:"metric,omitempty"` // RAM sampling metric version
 	At          time.Time `json:"at"`
 }
 
@@ -69,6 +77,10 @@ func (s *Store) Get(id string) (Entry, bool) {
 // Validated returns the record only when it was measured with the current
 // version of the script (same mtime). When the script cannot be stat'ed the
 // record is trusted: the footprint is still the best available estimate.
+//
+// A record written under an older RAM metric keeps its VRAM half (sampled
+// from nvidia-smi per-PID, never affected by mmap) but reports RAM as 0, so
+// the scheduler re-learns it instead of planning against a phantom number.
 func (s *Store) Validated(id, script string) (Entry, bool) {
 	e, ok := s.Get(id)
 	if !ok {
@@ -76,6 +88,9 @@ func (s *Store) Validated(id, script string) (Entry, bool) {
 	}
 	if st, err := os.Stat(script); err == nil && st.ModTime().Unix() != e.ScriptMtime {
 		return Entry{}, false // script changed since the measurement: stale
+	}
+	if e.Metric != CurrentMetric {
+		e.RAMMB = 0
 	}
 	return e, true
 }
