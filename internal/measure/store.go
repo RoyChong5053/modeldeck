@@ -28,7 +28,7 @@ const CurrentMetric = "anon-v1"
 type Entry struct {
 	VRAMMB      int64     `json:"vram_mb"`
 	RAMMB       int64     `json:"ram_mb"`
-	ScriptMtime int64     `json:"script_mtime"`   // unix seconds; script mtime when measured
+	ScriptMtime int64     `json:"script_mtime"`     // unix seconds; script mtime when measured
 	Metric      string    `json:"metric,omitempty"` // RAM sampling metric version
 	At          time.Time `json:"at"`
 }
