@@ -216,6 +216,56 @@ func TestLegacyBudgetWithoutFreeTelemetry(t *testing.T) {
 	}
 }
 
+// The 2026-12-20 17:54 incident: qwen4 carried a VmRSS-inflated learned RAM
+// peak (22909MB) above what the machine could offer, and every start attempt
+// died with a bare "insufficient memory" that named no resource. The refusal
+// must say which budget is short and by how much.
+func TestNoFitMessageNamesShortRAMWithNumbers(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	qwen4 := &config.Entry{ID: "qwen4", Placement: "gpu"} // learned 7214 / 22909
+	// Card is fine (7353 free ≥ 7214); the machine offers less RAM than the
+	// phantom peak needs: ext = 27735-23500 = 4235 > 2500 reserve →
+	// avail = 23500 - 1735 = 21765 < 22909.
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7353, UsedMB: 497}
+
+	_, ok, msg := s.planForLocked(qwen4, nil, gpu, 23500, 27735, 7214, 22909)
+	if ok {
+		t.Fatal("RAM-short request must be refused")
+	}
+	if !strings.Contains(msg, "RAM: need 22909MB") || !strings.Contains(msg, "avail 21765MB") {
+		t.Fatalf("refusal must name the short RAM budget with numbers, got %q", msg)
+	}
+	if strings.Contains(msg, "VRAM: need") {
+		t.Fatalf("VRAM side fits (7353 ≥ 7214) and must not be reported, got %q", msg)
+	}
+}
+
+// The mirror case: VRAM is the binding constraint, and the message must say
+// so instead of blaming RAM.
+func TestNoFitMessageNamesShortVRAMWithNumbers(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	qwen4 := &config.Entry{ID: "qwen4", Placement: "gpu"}
+	// 7188MB held by non-deck usage: avail = 1000 - (7188-500) < 7214.
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 1000, UsedMB: 7188}
+
+	_, ok, msg := s.planForLocked(qwen4, nil, gpu, 24000, 27735, 7214, 1000)
+	if ok {
+		t.Fatal("VRAM-short request must be refused")
+	}
+	if !strings.Contains(msg, "VRAM: need 7214MB") {
+		t.Fatalf("refusal must name the short VRAM budget, got %q", msg)
+	}
+	// "VRAM: need" contains "RAM: need" as a substring, so match the item
+	// boundary, not the bare prefix.
+	if strings.Contains(msg, "; RAM: need") || strings.Contains(msg, "(RAM: need") {
+		t.Fatalf("RAM side fits and must not be reported, got %q", msg)
+	}
+}
+
 func TestCanEvictForBasics(t *testing.T) {
 	t.Parallel()
 

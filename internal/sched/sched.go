@@ -552,7 +552,18 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 			if ev == 0 && e.Placement == "gpu" {
 				return nil, false, "unknown VRAM and not enough idle GPU occupants to clear the way"
 			}
-			return nil, false, "insufficient memory and no idle evictable entry"
+			// Name the short resource(s) with their numbers: a bare
+			// "insufficient memory" left the 2026-12-20 incident looking
+			// like a VRAM problem when the RAM budget (fed by a phantom
+			// VmRSS peak) was the one refusing the start.
+			var short []string
+			if needsV && useV && ev > availV {
+				short = append(short, fmt.Sprintf("VRAM: need %dMB, avail %dMB", ev, availV))
+			}
+			if useR && er > availR {
+				short = append(short, fmt.Sprintf("RAM: need %dMB, avail %dMB", er, availR))
+			}
+			return nil, false, fmt.Sprintf("insufficient memory (%s) and no idle evictable entry", strings.Join(short, "; "))
 		}
 		victim[cand.id] = true
 		// Credit the victim's declared footprint. An under-declared victim
