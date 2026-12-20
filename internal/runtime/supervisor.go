@@ -690,7 +690,7 @@ func (s *Supervisor) sampleOnce() {
 		group := map[int]bool{}
 		for _, p := range pids {
 			group[p] = true
-			rss += pidRSSKB(p)
+			rss += pidMemKB(p)
 		}
 		if gpu.OK {
 			for p, mb := range gpu.PerPID {

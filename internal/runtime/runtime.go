@@ -35,6 +35,9 @@ type Runtime struct {
 	lastErr   string
 
 	inflight atomic.Int64
+	// curRSS/peakRSS hold the process group's anonymous+shmem memory (see
+	// pidMemKB), not VmRSS: mmap'd weight files are reclaimable cache and
+	// must not count as the model's RAM footprint.
 	curRSS   atomic.Int64
 	peakRSS  atomic.Int64
 	curVRAM  atomic.Int64

@@ -3,6 +3,7 @@ package runtime
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"runtime"
@@ -41,7 +42,8 @@ func meminfoField(key string) int64 {
 	return 0
 }
 
-// GroupRSSKB sums VmRSS of every process whose process group id == pgid.
+// GroupRSSKB sums the memory pressure of every process whose process group
+// id == pgid (anonymous + shmem pages, see pidMemKB).
 func GroupRSSKB(pgid int) int64 {
 	if pgid <= 0 {
 		return 0
@@ -62,7 +64,7 @@ func GroupRSSKB(pgid int) int64 {
 		if procGroup(pid) != pgid {
 			continue
 		}
-		if rss := pidRSSKB(pid); rss > 0 {
+		if rss := pidMemKB(pid); rss > 0 {
 			total += rss
 		}
 	}
@@ -88,21 +90,52 @@ func procGroup(pid int) int {
 	return pgrp
 }
 
-func pidRSSKB(pid int) int64 {
+// pidMemKB returns the process's real memory pressure: RssAnon + RssShmem.
+//
+// VmRSS would be wrong for the scheduler: a model launched with --load-mode
+// mmap maps its multi-GB weight files into the address space, and those file
+// pages count toward RSS even though the kernel can drop them at any time
+// (the weights live in VRAM). A 35B model showed VmRSS 18.5GB while RssAnon
+// was 0.8GB — planning against RSS made such a model look like it needed
+// 20GB of RAM and refused to start on a machine that had plenty.
+// Shmem counts because it is not file-backed reclaimable cache. Kernels
+// without the RssAnon field (pre-3.4, effectively nonexistent) fall back to
+// VmRSS so the sample is never silently zero.
+func pidMemKB(pid int) int64 {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
 		return 0
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, "VmRSS:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, _ := strconv.ParseInt(fields[1], 10, 64)
-				return kb
-			}
+	return memKBFromStatus(string(b))
+}
+
+// memKBFromStatus parses the memory lines of /proc/<pid>/status.
+func memKBFromStatus(status string) int64 {
+	var anon, shmem, vmRSS int64
+	var haveAnon bool
+	for _, line := range strings.Split(status, "\n") {
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		var kb int64
+		fmt.Sscanf(val, "%d", &kb)
+		switch key {
+		case "RssAnon":
+			anon += kb
+			haveAnon = true
+		case "RssShmem":
+			shmem += kb
+			haveAnon = true
+		case "VmRSS":
+			vmRSS = kb
 		}
 	}
-	return 0
+	if !haveAnon {
+		return vmRSS
+	}
+	return anon + shmem
 }
 
 // GPUStats is a thin wrapper over nvidia-smi. ok is false when no GPU/tool.
