@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,6 +63,7 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 	if q := s.cfg.Budgets.QueueTimeoutS; q > 0 {
 		deadline = time.Now().Add(time.Duration(q) * time.Second)
 	}
+	loggedNoFit := false
 
 	for {
 		s.mu.Lock()
@@ -81,15 +83,20 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 			return rt, nil
 		}
 
-		victims, ok, reason := s.planLocked(e)
+		victims, ok, msg := s.planLocked(e)
 		if !ok {
 			onNoFit := s.cfg.Budgets.OnNoFit
 			if e.OnNoFit != "" {
 				onNoFit = e.OnNoFit
 			}
+			if !loggedNoFit {
+				// One line per request: why the deck refused to start it.
+				fmt.Printf("[sched] %s: cannot start (%s) -> %s\n", e.ID, msg, onNoFit)
+				loggedNoFit = true
+			}
 			if onNoFit == "reject" {
 				s.mu.Unlock()
-				return nil, &NoFitError{Reason: reason}
+				return nil, &NoFitError{Reason: msg}
 			}
 			ch := s.waitCh
 			s.mu.Unlock()
@@ -98,10 +105,22 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 			}
 			continue
 		}
+		if len(victims) > 0 {
+			ids := make([]string, 0, len(victims))
+			for _, v := range victims {
+				ids = append(ids, v.id)
+			}
+			reason := ""
+			if msg != "" {
+				reason = " (" + msg + ")"
+			}
+			fmt.Printf("[sched] starting %s: evicting %s%s\n", e.ID, strings.Join(ids, ", "), reason)
+		}
 
+		lv, lr := s.learned(e)
 		s.reserved[e.ID] = reservation{
 			kind: "starting", entry: e,
-			vram: entryVRAM(e, s.sup.Get(e.ID)), ram: entryRAM(e, s.sup.Get(e.ID)), port: e.Port,
+			vram: entryVRAM(e, s.sup.Get(e.ID), lv), ram: entryRAM(e, s.sup.Get(e.ID), lr), port: e.Port,
 		}
 		for _, v := range victims {
 			s.reserved[v.id] = reservation{kind: "stopping", entry: v.entry, vram: v.vram, ram: v.ram, port: v.port}
@@ -332,6 +351,17 @@ func (s *Scheduler) occupantsLocked() []occupant {
 // that is feasible without interrupting in-flight requests.
 func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 	occ := s.occupantsLocked()
+	lv, lr := s.learned(e)
+	rt := s.sup.Get(e.ID)
+	return s.planForLocked(e, occ, s.sup.GPU(), runtime.MemAvailableMB(), runtime.MemTotalMB(),
+		entryVRAM(e, rt, lv), entryRAM(e, rt, lr))
+}
+
+// planForLocked is the decision core of planLocked with every input passed
+// in, so tests can drive it without a live supervisor or host telemetry.
+func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.GPUStats,
+	memAvailMB, memTotalMB int64, ev, er int64,
+) ([]occupant, bool, string) {
 	victim := map[string]bool{}
 	add := func(o occupant) {
 		if o.id != e.ID {
@@ -356,10 +386,22 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 			add(o)
 		}
 	}
+	// First-run rule: a GPU entry whose memory has never been measured must
+	// not guess — clear the way. Every idle evictable GPU occupant is
+	// released so the unknown model can load onto an empty card; its real
+	// footprint is recorded afterwards for the next planning round. Without
+	// this, an unknown request sees budget 0 (entryVRAM = 0) and evicts
+	// nobody, then OOMs mid-load.
+	if e.Placement == "gpu" && gpu.OK && ev == 0 {
+		for _, o := range occ {
+			if o.entry.Placement == "gpu" && canEvictFor(e, o) {
+				victim[o.id] = true
+			}
+		}
+	}
 	// Safety: two GPU entries with unmeasured memory must not start together on
 	// a first run (an 8GB card would OOM). Once measured, the budget decides.
-	if s.cfg.Budgets.SerializeUnknownGPUOn() && e.Placement == "gpu" &&
-		entryVRAM(e, s.sup.Get(e.ID)) == 0 {
+	if s.cfg.Budgets.SerializeUnknownGPUOn() && e.Placement == "gpu" && ev == 0 {
 		for _, o := range occ {
 			if o.entry.Placement == "gpu" && o.vram == 0 {
 				add(o)
@@ -401,18 +443,36 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 	}
 
 	// Resource budgets.
+	//
+	// Prefer real free memory over the per-process sum: the sum only sees
+	// what modeldeck declared or measured, while the card also carries the
+	// desktop session and under-declared entries, and it misses all of it
+	// (the classic "sum fits, load OOMs"). Free memory already excludes
+	// everything that is running, so only reservations whose process has not
+	// allocated yet (kind "starting") need subtracting. Without telemetry we
+	// fall back to the legacy total-minus-reserve vs resident-sum check.
 	var (
-		useV, useR       bool
-		budgetV, budgetR int64
-		usageV, usageR   int64
+		useV, useR     bool
+		freeV, freeR   bool // budgets come from actual free memory
+		availV, availR int64
+		usageV, usageR int64 // legacy mode: what the residents occupy
 	)
-	if gpu := s.sup.GPU(); gpu.OK && gpu.TotalMB > 0 {
+	if gpu.OK && gpu.TotalMB > 0 {
 		useV = true
-		budgetV = gpu.TotalMB - int64(s.cfg.Budgets.VRAMReserveMB)
+		freeV = gpu.FreeMB > 0
+		if freeV {
+			availV = int64(gpu.FreeMB) - int64(s.cfg.Budgets.VRAMReserveMB)
+		} else {
+			availV = int64(gpu.TotalMB) - int64(s.cfg.Budgets.VRAMReserveMB)
+		}
 	}
-	if total := runtime.MemTotalMB(); total > 0 {
+	freeR = memAvailMB > 0
+	if freeR {
 		useR = true
-		budgetR = total - int64(s.cfg.Budgets.RAMReserveMB)
+		availR = memAvailMB - int64(s.cfg.Budgets.RAMReserveMB)
+	} else if memTotalMB > 0 {
+		useR = true
+		availR = memTotalMB - int64(s.cfg.Budgets.RAMReserveMB)
 	}
 	for _, o := range occ {
 		if victim[o.id] {
@@ -421,8 +481,28 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 		usageV += o.vram
 		usageR += o.ram
 	}
-	ev := entryVRAM(e, s.sup.Get(e.ID))
-	er := entryRAM(e, s.sup.Get(e.ID))
+	if useV && !freeV {
+		availV -= usageV // legacy mode: residents are not part of the budget yet
+	}
+	if useR && !freeR {
+		availR -= usageR
+	}
+	if freeV {
+		for _, o := range occ {
+			if victim[o.id] || o.kind != "starting" {
+				continue
+			}
+			availV -= o.vram // not visible in the free-memory sample yet
+		}
+	}
+	if freeR {
+		for _, o := range occ {
+			if victim[o.id] || o.kind != "starting" {
+				continue
+			}
+			availR -= o.ram
+		}
+	}
 	// A pure CPU entry (no VRAM of its own, placement cpu) is not subject to
 	// the VRAM budget. Without this, a GPU entry that grew past the budget
 	// would make every CPU-only request fail even though it needs no VRAM.
@@ -430,14 +510,26 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 	// small measured footprint — still go through the VRAM check.
 	needsV := ev > 0 || e.Placement == "gpu"
 
-	for (needsV && useV && usageV+ev > budgetV) || (useR && usageR+er > budgetR) {
+	for (needsV && useV && ev > availV) || (useR && er > availR) {
 		cand, found := s.pickVictim(occ, victim, e)
 		if !found {
 			return nil, false, "insufficient memory and no idle evictable entry"
 		}
 		victim[cand.id] = true
-		usageV -= cand.vram
-		usageR -= cand.ram
+		// Credit the victim's declared footprint. An under-declared victim
+		// actually frees more than credited, so the loop keeps evicting only
+		// when the card is genuinely tight — the safe direction.
+		availV += cand.vram
+		availR += cand.ram
+	}
+
+	// An entry whose VRAM is unknown cannot be budget-checked (ev = 0 fits
+	// any number), so do not gamble when the card is still not comfortably
+	// free after clearing the way: refuse and let the queue retry instead of
+	// starting a load that would OOM mid-way. Once the entry has run once,
+	// its measured footprint replaces this blunt rule.
+	if e.Placement == "gpu" && useV && freeV && ev == 0 && availV*2 < int64(gpu.TotalMB) {
+		return nil, false, fmt.Sprintf("unknown VRAM and only ~%dMB free after evictions", availV)
 	}
 
 	var victims []occupant
@@ -449,35 +541,42 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 	return victims, true, ""
 }
 
+// canEvictFor reports whether o may be evicted to make room for e: a running,
+// idle, evictable occupant that is not pinned to e's side and — for a
+// secondary request — not a resident primary that has no idle limit.
+func canEvictFor(e *config.Entry, o occupant) bool {
+	if o.id == e.ID || o.kind != "running" || !o.idle {
+		return false
+	}
+	// A locked (pinned) model is a candidate too — it just ranks lower than
+	// an ordinary idle model, so warming up is given up only when there is
+	// nothing else left to release.
+	if !o.entry.EvictableOK() {
+		return false
+	}
+	if contains(e.TogetherWith, o.id) {
+		return false
+	}
+	// A secondary request must not evict a resident primary model. The
+	// only exception is an explicit idle limit on that primary: once it
+	// has been idle for EvictAfterIdleS seconds it may be released.
+	if e.IsSecondary() && !o.entry.IsSecondary() {
+		limit := o.entry.EvictAfterIdleS
+		if limit <= 0 || time.Since(o.last) < time.Duration(limit)*time.Second {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Scheduler) pickVictim(occ []occupant, victim map[string]bool, e *config.Entry) (occupant, bool) {
 	if !e.EvictOthersOK() {
 		return occupant{}, false
 	}
 	var cands []occupant
 	for _, o := range occ {
-		if victim[o.id] || o.id == e.ID {
+		if victim[o.id] || !canEvictFor(e, o) {
 			continue
-		}
-		if o.kind != "running" || !o.idle {
-			continue
-		}
-		// A locked (pinned) model is a candidate too — it just ranks lower
-		// than an ordinary idle model, so warming up is given up only when
-		// there is nothing else left to release.
-		if !o.entry.EvictableOK() {
-			continue
-		}
-		if contains(e.TogetherWith, o.id) {
-			continue
-		}
-		// A secondary request must not evict a resident primary model. The
-		// only exception is an explicit idle limit on that primary: once it
-		// has been idle for EvictAfterIdleS seconds it may be released.
-		if e.IsSecondary() && !o.entry.IsSecondary() {
-			limit := o.entry.EvictAfterIdleS
-			if limit <= 0 || time.Since(o.last) < time.Duration(limit)*time.Second {
-				continue
-			}
 		}
 		cands = append(cands, o)
 	}
@@ -545,7 +644,29 @@ func liveRAM(rt *runtime.Runtime) int64 {
 	return int64(rt.Entry.Resources.RAMMB)
 }
 
-func entryVRAM(e *config.Entry, rt *runtime.Runtime) int64 {
+// learned returns the persisted measured footprint of e (VRAM MB, RAM MB),
+// validated against the current launch script. Zero when nothing usable is
+// known — the scheduler plans those as "unknown" and falls back to the
+// first-run rules.
+func (s *Scheduler) learned(e *config.Entry) (int64, int64) {
+	if s.sup == nil {
+		return 0, 0
+	}
+	ms := s.sup.Meas()
+	if ms == nil || e.Script == "" {
+		return 0, 0
+	}
+	rec, ok := ms.Validated(e.ID, e.Script)
+	if !ok {
+		return 0, 0
+	}
+	return rec.VRAMMB, rec.RAMMB
+}
+
+// entryVRAM resolves the VRAM e will occupy when starting. Priority: manual
+// declaration (the user's explicit intent — never overridden by observation),
+// live sampling, the learned footprint, then the static config value.
+func entryVRAM(e *config.Entry, rt *runtime.Runtime, learnedMB int64) int64 {
 	if e.ManualRes && e.Resources.VRAMMB > 0 {
 		return int64(e.Resources.VRAMMB)
 	}
@@ -557,10 +678,14 @@ func entryVRAM(e *config.Entry, rt *runtime.Runtime) int64 {
 			return v
 		}
 	}
+	if learnedMB > 0 {
+		return learnedMB
+	}
 	return int64(e.Resources.VRAMMB)
 }
 
-func entryRAM(e *config.Entry, rt *runtime.Runtime) int64 {
+// entryRAM resolves e's RAM footprint with the same priority as entryVRAM.
+func entryRAM(e *config.Entry, rt *runtime.Runtime, learnedMB int64) int64 {
 	if e.ManualRes && e.Resources.RAMMB > 0 {
 		return int64(e.Resources.RAMMB)
 	}
@@ -571,6 +696,9 @@ func entryRAM(e *config.Entry, rt *runtime.Runtime) int64 {
 		if v := rt.PeakRSSKBVal(); v > 0 {
 			return v / 1024
 		}
+	}
+	if learnedMB > 0 {
+		return learnedMB
 	}
 	return int64(e.Resources.RAMMB)
 }

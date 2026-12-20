@@ -350,6 +350,7 @@ func runServe(cfgPath string, keep bool) {
 			}
 		}
 	}
+	sup.FlushMeasurements()
 }
 
 // listenAll binds every address in a comma separated list. Addresses that

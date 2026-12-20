@@ -184,8 +184,19 @@ Three layers, all UI/API-configurable:
 1. **Hard — port uniqueness (lane).** Entries that share a port can never run together.
    An entry can also declare `exclusive: true` (runs alone) or `mutex_with: [ids]`.
 2. **Resource — measured budgets.** VRAM is sampled via `nvidia-smi`, RAM via
-   `/proc`. Peaks measured on the first run feed back into `resources` (unless
-   `manual_resources: true`). `budgets.*_reserve_mb` is kept free.
+   `/proc`. The budget is planned against the card's **actual free memory**
+   (minus `budgets.*_reserve_mb`), not a sum of declared footprints — so the
+   desktop session and under-declared entries are accounted for instead of
+   causing an OOM mid-load. Peaks measured on each run are persisted to
+   `state_dir/measurements.json` and reused by later plans; they are
+   invalidated automatically when the launch script changes. A record never
+   overrides `manual_resources` — the hand-written value stays the
+   declaration of intent — but the deck logs a warning when observation
+   contradicts it. An entry whose VRAM is still unknown (first run) **clears
+   the way**: every idle evictable GPU occupant is released so it can load
+   onto an empty card, and its real footprint is recorded for next time. If
+   the card is not comfortably free after clearing, the start is refused
+   (queued or rejected per `on_no_fit`) instead of gambled.
 3. **Soft — preferences.** `priority` (lower evicted first), `pinned` (kept warm: not
    unloaded while idle, but released when a request needs the room), `evictable`
    (`false` = never evicted), `together_with`, `tier` (`primary` / `secondary`).

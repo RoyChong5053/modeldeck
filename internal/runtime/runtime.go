@@ -40,6 +40,18 @@ type Runtime struct {
 	curVRAM  atomic.Int64
 	peakVRAM atomic.Int64
 
+	// reachedReady marks the current process generation as having served at
+	// least one readiness check. Peaks of a generation that died during load
+	// (e.g. CUDA OOM) are partial and must not be fed back as the footprint:
+	// they would understate what the model really needs and poison the next
+	// plan. scriptMtime fingerprints the launch script for the learned-data
+	// store (a changed script invalidates the measurement). measWarned limits
+	// the "declared value contradicted by observation" warning to one per
+	// generation.
+	reachedReady atomic.Bool
+	scriptMtime  atomic.Int64
+	measWarned   atomic.Bool
+
 	logs    *LogBuffer
 	logPath string
 	logFile *os.File

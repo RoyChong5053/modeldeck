@@ -36,10 +36,10 @@ func TestManualResourcesOverrideRuntimeMeasurements(t *testing.T) {
 		Placement: "gpu",
 	}
 	rt := runtime.NewRuntime(e, "")
-	if got := entryVRAM(e, rt); got != 1200 {
+	if got := entryVRAM(e, rt, 0); got != 1200 {
 		t.Fatalf("entryVRAM = %d, want 1200", got)
 	}
-	if got := entryRAM(e, rt); got != 1400 {
+	if got := entryRAM(e, rt, 0); got != 1400 {
 		t.Fatalf("entryRAM = %d, want 1400", got)
 	}
 	if got := liveVRAM(rt); got != 1200 {

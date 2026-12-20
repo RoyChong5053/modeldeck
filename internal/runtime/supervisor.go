@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"modeldeck/internal/config"
+	"modeldeck/internal/measure"
 )
 
 // Supervisor owns the lifecycle of every entry's process.
@@ -25,6 +26,10 @@ type Supervisor struct {
 	cfg      *config.Config
 	logDir   string
 	ownerPID int
+
+	// meas persists learned footprints across restarts. The scheduler reads
+	// it through Meas() when planning loads of entries that declare nothing.
+	meas *measure.Store
 
 	mu  sync.Mutex
 	rts map[string]*Runtime
@@ -55,6 +60,7 @@ func NewSupervisor(cfg *config.Config) (*Supervisor, error) {
 		logDir:   logDir,
 		ownerPID: os.Getpid(),
 		rts:      map[string]*Runtime{},
+		meas:     measure.Load(filepath.Join(cfg.Server.StateDir, "measurements.json")),
 	}
 	for _, e := range cfg.Entries {
 		s.rts[e.ID] = NewRuntime(e, filepath.Join(logDir, e.ID+".log"))
@@ -62,6 +68,16 @@ func NewSupervisor(cfg *config.Config) (*Supervisor, error) {
 	s.cleanupOrphans()
 	go s.sampleLoop()
 	return s, nil
+}
+
+// Meas returns the learned-footprint store (may be nil in tests).
+func (s *Supervisor) Meas() *measure.Store { return s.meas }
+
+// FlushMeasurements persists any pending learned footprints (shutdown path).
+func (s *Supervisor) FlushMeasurements() {
+	if s.meas != nil {
+		s.meas.Flush()
+	}
 }
 
 func (s *Supervisor) Get(id string) *Runtime {
@@ -190,6 +206,12 @@ func (s *Supervisor) Start(ctx context.Context, e *config.Entry) (*Runtime, erro
 		rt.peakRSS.Store(0)
 		rt.curVRAM.Store(0)
 		rt.peakVRAM.Store(0)
+		rt.reachedReady.Store(false)
+		if st, err := os.Stat(e.Script); err == nil {
+			rt.scriptMtime.Store(st.ModTime().Unix())
+		} else {
+			rt.scriptMtime.Store(0)
+		}
 		rt.mu.Unlock()
 		break
 	}
@@ -331,17 +353,81 @@ func (s *Supervisor) waitProc(rt *Runtime, cmd *exec.Cmd) {
 	rt.closeDone()
 
 	// Feed measured resources back into the config (unless pinned manually).
-	if !rt.Entry.ManualRes {
-		rt.mu.Lock()
-		if peak := rt.peakVRAM.Load(); peak > 0 {
-			rt.Entry.Resources.VRAMMB = int(peak)
+	// Only a generation that actually became ready has a meaningful footprint:
+	// a process that died during load (CUDA OOM) peaked at a partial
+	// allocation, and feeding that back would understate the model and make
+	// the next plan start it into another OOM. Drop those peaks instead.
+	if rt.reachedReady.Load() {
+		if !rt.Entry.ManualRes {
+			rt.mu.Lock()
+			if peak := rt.peakVRAM.Load(); peak > 0 {
+				rt.Entry.Resources.VRAMMB = int(peak)
+			}
+			if peak := rt.peakRSS.Load(); peak > 0 {
+				rt.Entry.Resources.RAMMB = int(peak / 1024)
+			}
+			rt.mu.Unlock()
 		}
-		if peak := rt.peakRSS.Load(); peak > 0 {
-			rt.Entry.Resources.RAMMB = int(peak / 1024)
-		}
-		rt.mu.Unlock()
+	} else {
+		rt.peakVRAM.Store(0)
+		rt.peakRSS.Store(0)
 	}
+	// Persist the final peak of this generation and flush to disk.
+	s.recordMeasured(rt, true)
 	s.notify(rt.Entry.ID)
+}
+
+// recordMeasured writes the generation's peak footprint into the learned-data
+// store. Only ready generations are recorded; the stored value is the
+// historical maximum so a shorter run never erases a known larger footprint.
+// force flushes to disk (process exit); otherwise the store's periodic flush
+// catches up and updates are only triggered by meaningful growth.
+func (s *Supervisor) recordMeasured(rt *Runtime, force bool) {
+	if s.meas == nil || !rt.reachedReady.Load() {
+		return
+	}
+	peakV := rt.peakVRAM.Load()
+	peakR := rt.peakRSS.Load() / 1024
+	if peakV <= 0 && peakR <= 0 {
+		return
+	}
+	prev, ok := s.meas.Get(rt.Entry.ID)
+	const stepMB = 128
+	if !force && ok && peakV <= prev.VRAMMB+stepMB && peakR <= prev.RAMMB+stepMB {
+		return // nothing grew meaningfully since the last record
+	}
+	rec := measure.Entry{
+		VRAMMB:      peakV,
+		RAMMB:       peakR,
+		ScriptMtime: rt.scriptMtime.Load(),
+		At:          time.Now(),
+	}
+	if ok {
+		if prev.VRAMMB > rec.VRAMMB {
+			rec.VRAMMB = prev.VRAMMB
+		}
+		if prev.RAMMB > rec.RAMMB {
+			rec.RAMMB = prev.RAMMB
+		}
+	}
+	s.meas.Update(rt.Entry.ID, rec)
+	if force {
+		s.meas.Flush()
+	}
+
+	// Nudge the user when the observed footprint contradicts a hand-written
+	// declaration (once per process generation): manual_resources wins in
+	// planning, so a stale low declaration keeps under-provisioning the model.
+	if e := rt.Entry; e.ManualRes && !rt.measWarned.Swap(true) {
+		if int64(e.Resources.VRAMMB) > 0 && rec.VRAMMB > int64(e.Resources.VRAMMB)*5/4 {
+			fmt.Printf("[meas] warn: %s peak VRAM %dMB exceeds declared %dMB (manual_resources)\n",
+				e.ID, rec.VRAMMB, e.Resources.VRAMMB)
+		}
+		if int64(e.Resources.RAMMB) > 0 && rec.RAMMB > int64(e.Resources.RAMMB)*5/4 {
+			fmt.Printf("[meas] warn: %s peak RAM %dMB exceeds declared %dMB (manual_resources)\n",
+				e.ID, rec.RAMMB, e.Resources.RAMMB)
+		}
+	}
 }
 
 func (s *Supervisor) probe(rt *Runtime, e *config.Entry) {
@@ -364,6 +450,7 @@ func (s *Supervisor) probe(rt *Runtime, e *config.Entry) {
 				rt.lastUsed = time.Now()
 			}
 			rt.mu.Unlock()
+			rt.reachedReady.Store(true)
 			rt.closeReady()
 			s.notify(e.ID)
 			return
@@ -620,6 +707,9 @@ func (s *Supervisor) sampleOnce() {
 		if vram > rt.peakVRAM.Load() {
 			rt.peakVRAM.Store(vram)
 		}
+		// Track the growing footprint in the learned-data store (throttled
+		// by meaningful growth inside recordMeasured).
+		s.recordMeasured(rt, false)
 	}
 }
 
