@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"modeldeck/internal/config"
+	"modeldeck/internal/events"
 	"modeldeck/internal/proxy"
 	"modeldeck/internal/registry"
 	"modeldeck/internal/runtime"
@@ -123,6 +124,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request, rel string) {
 		writeJSON(w, http.StatusOK, s.statusPayload(r.RemoteAddr))
 	case "mem":
 		writeJSON(w, http.StatusOK, s.memPayload())
+	case "events":
+		s.eventsHandler(w, r)
 	case "release":
 		s.releaseIdle(w, r)
 	case "scan":
@@ -267,6 +270,22 @@ func (s *Server) memPayload() map[string]any {
 			"total_mb": gpu.TotalMB,
 		},
 	}
+}
+
+// eventsHandler serves the scheduler decision feed for the WebUI.
+// GET /api/events?after=<seq> returns the events with seq > after (oldest
+// first) plus the latest seq, so the UI can poll incrementally.
+func (s *Server) eventsHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	evs := events.RingRef().Since(after)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": evs,
+		"latest": events.RingRef().Latest(),
+	})
 }
 
 func (s *Server) action(w http.ResponseWriter, r *http.Request, id, action string) {

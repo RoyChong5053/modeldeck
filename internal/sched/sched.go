@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"modeldeck/internal/config"
+	"modeldeck/internal/events"
 	"modeldeck/internal/runtime"
 )
 
@@ -91,7 +92,8 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 			}
 			if !loggedNoFit {
 				// One line per request: why the deck refused to start it.
-				fmt.Printf("[sched] %s: cannot start (%s) -> %s\n", e.ID, msg, onNoFit)
+				// Goes to journald and to the WebUI event feed.
+				events.Emit("sched", e.ID, "%s: cannot start (%s) -> %s", e.ID, msg, onNoFit)
 				loggedNoFit = true
 			}
 			if onNoFit == "reject" {
@@ -114,7 +116,7 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 			if msg != "" {
 				reason = " (" + msg + ")"
 			}
-			fmt.Printf("[sched] starting %s: evicting %s%s\n", e.ID, strings.Join(ids, ", "), reason)
+			events.Emit("sched", e.ID, "starting %s: evicting %s%s", e.ID, strings.Join(ids, ", "), reason)
 		}
 
 		lv, lr := s.learned(e)
@@ -132,7 +134,7 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 			if v.entry.Pinned {
 				// The model was kept warm on purpose; say so, because it is
 				// being given up to serve this request.
-				fmt.Printf("[sched] released locked %s to make room for %s\n", v.id, e.ID)
+				events.Emit("sched", e.ID, "released locked %s to make room for %s", v.id, e.ID)
 			}
 			_ = s.sup.Stop(v.id)
 			s.mu.Lock()

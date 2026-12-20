@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"modeldeck/internal/config"
+	"modeldeck/internal/events"
 	"modeldeck/internal/measure"
 )
 
@@ -419,17 +420,19 @@ func (s *Supervisor) recordMeasured(rt *Runtime, force bool) {
 	if force {
 		s.meas.Flush()
 	}
+	events.Emit("meas", rt.Entry.ID, "recorded %s: vram %dMB ram %dMB (metric %s)",
+		rt.Entry.ID, rec.VRAMMB, rec.RAMMB, rec.Metric)
 
 	// Nudge the user when the observed footprint contradicts a hand-written
 	// declaration (once per process generation): manual_resources wins in
 	// planning, so a stale low declaration keeps under-provisioning the model.
 	if e := rt.Entry; e.ManualRes && !rt.measWarned.Swap(true) {
 		if int64(e.Resources.VRAMMB) > 0 && rec.VRAMMB > int64(e.Resources.VRAMMB)*5/4 {
-			fmt.Printf("[meas] warn: %s peak VRAM %dMB exceeds declared %dMB (manual_resources)\n",
+			events.Emit("meas", e.ID, "warn: %s peak VRAM %dMB exceeds declared %dMB (manual_resources)",
 				e.ID, rec.VRAMMB, e.Resources.VRAMMB)
 		}
 		if int64(e.Resources.RAMMB) > 0 && rec.RAMMB > int64(e.Resources.RAMMB)*5/4 {
-			fmt.Printf("[meas] warn: %s peak RAM %dMB exceeds declared %dMB (manual_resources)\n",
+			events.Emit("meas", e.ID, "warn: %s peak RAM %dMB exceeds declared %dMB (manual_resources)",
 				e.ID, rec.RAMMB, e.Resources.RAMMB)
 		}
 	}

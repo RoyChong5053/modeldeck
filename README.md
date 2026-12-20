@@ -23,7 +23,9 @@ rename/clone/trash with live config write-back). Validated by a 73-check smoke s
 
 The WebUI is built for phones first: the entries table collapses into cards on narrow
 screens, and the **Events** + **Dashboard** panels are pinned to the top so the ongoing
-operations and the hardware of the machine you are looking at are always visible. Every
+operations, the scheduler's decisions (why a model was queued, refused, or evicted —
+polled from `/api/events`, never just buried in journald), and the hardware of the machine
+you are looking at are always visible. Every
 device shows its own hostname (coloured chip + browser tab title), so five deck tabs are
 told apart at a glance.
 
@@ -184,7 +186,11 @@ Three layers, all UI/API-configurable:
 1. **Hard — port uniqueness (lane).** Entries that share a port can never run together.
    An entry can also declare `exclusive: true` (runs alone) or `mutex_with: [ids]`.
 2. **Resource — measured budgets.** VRAM is sampled via `nvidia-smi`, RAM via
-   `/proc`. The budget is planned against the card's **actual free memory**,
+   `/proc` as **anonymous + shmem pages** — not VmRSS: a model launched with
+   `--load-mode mmap` maps its weight files into the address space, and those
+   file pages are reclaimable cache, not memory pressure (they would inflate
+   the learned footprint ~20x and make the model unstartable). The budget is
+   planned against the card's **actual free memory**,
    not a sum of declared footprints — so the desktop session and
    under-declared entries are accounted for instead of causing an OOM
    mid-load. `budgets.*_reserve_mb` is the system's allowance: non-deck usage
@@ -307,6 +313,7 @@ Duplicate ids across directories are disambiguated with a directory hint
 ```
 GET    /api/status                         # entries + budgets + mem + gpu + host
 GET    /api/mem
+GET    /api/events?after=N                 # scheduler decision feed: queue/refuse/evict + learned footprints
 GET    /api/entries
 GET    /api/entries/{id}
 POST   /api/entries                        # create; or {"clone_of": id, "id": new}

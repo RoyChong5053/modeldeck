@@ -89,10 +89,53 @@ function short(s, n) {
   s = (s || "").trim();
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
-function log(msg) {
+// ---- unified activity feed: client actions + deck scheduler events ----
+// Scheduler decisions (queue / refuse / evict, learned footprints) used to
+// live only in journald, so a start that went to the queue left the UI with
+// no hint at all. /api/events is now polled on every refresh and merged into
+// this feed, newest first.
+let eventSeq = 0; // backend watermark; Clear keeps it so cleared events stay cleared
+const FEED_MAX = 200;
+
+function feedLine(ts, kind, text, warn) {
   const el = $("events");
-  const line = new Date().toLocaleTimeString() + "  " + msg;
-  el.textContent = (line + "\n" + el.textContent).split("\n").slice(0, 200).join("\n");
+  const div = document.createElement("div");
+  div.className = "evline" + (kind ? " ev-" + kind : "") + (warn ? " ev-warn" : "");
+  const t = document.createElement("span");
+  t.className = "evt";
+  t.textContent = ts;
+  div.appendChild(t);
+  if (kind) {
+    const k = document.createElement("span");
+    k.className = "evkind";
+    k.textContent = "[" + kind + "]";
+    div.appendChild(k);
+  }
+  const b = document.createElement("span");
+  b.className = "evb";
+  b.textContent = text;
+  div.appendChild(b);
+  el.prepend(div);
+  while (el.childNodes.length > FEED_MAX) el.removeChild(el.lastChild);
+}
+
+function log(msg) {
+  feedLine(new Date().toLocaleTimeString(), "", msg, false);
+}
+
+// pullEvents appends new scheduler decisions from the deck. The API returns
+// them oldest-first; the feed shows newest-first, so prepend in reverse.
+// An older deck without /api/events answers 404 — ignore silently.
+async function pullEvents() {
+  const { ok, data } = await api("GET", "/api/events?after=" + eventSeq);
+  if (!ok || !data || !Array.isArray(data.events)) return;
+  for (let i = data.events.length - 1; i >= 0; i--) {
+    const ev = data.events[i];
+    if (ev.seq <= eventSeq) continue;
+    eventSeq = ev.seq;
+    const warn = /warn|cannot start|refus|failed|OOM/i.test(ev.text);
+    feedLine(new Date(ev.time).toLocaleTimeString(), ev.kind || "", ev.text, warn);
+  }
 }
 const tail = (p) => (p || "").split("/").pop();
 
@@ -630,6 +673,7 @@ async function refresh() {
   renderEntries(entries);
   renderOps(entries);
   renderDashboard(data.host, data.budgets, entries);
+  await pullEvents();
 }
 
 // ---- auth wall ------------------------------------------------------------
