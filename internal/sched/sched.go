@@ -443,6 +443,9 @@ func liveVRAM(rt *runtime.Runtime) int64 {
 	if rt == nil {
 		return 0
 	}
+	if rt.Entry.ManualRes && rt.Entry.Resources.VRAMMB > 0 {
+		return int64(rt.Entry.Resources.VRAMMB)
+	}
 	if v := rt.CurVRAMMB(); v > 0 {
 		return v
 	}
@@ -456,6 +459,9 @@ func liveRAM(rt *runtime.Runtime) int64 {
 	if rt == nil {
 		return 0
 	}
+	if rt.Entry.ManualRes && rt.Entry.Resources.RAMMB > 0 {
+		return int64(rt.Entry.Resources.RAMMB)
+	}
 	if v := rt.CurRSSKBVal(); v > 0 {
 		return v / 1024
 	}
@@ -466,6 +472,9 @@ func liveRAM(rt *runtime.Runtime) int64 {
 }
 
 func entryVRAM(e *config.Entry, rt *runtime.Runtime) int64 {
+	if e.ManualRes && e.Resources.VRAMMB > 0 {
+		return int64(e.Resources.VRAMMB)
+	}
 	if rt != nil {
 		if v := rt.CurVRAMMB(); v > 0 {
 			return v
@@ -478,6 +487,9 @@ func entryVRAM(e *config.Entry, rt *runtime.Runtime) int64 {
 }
 
 func entryRAM(e *config.Entry, rt *runtime.Runtime) int64 {
+	if e.ManualRes && e.Resources.RAMMB > 0 {
+		return int64(e.Resources.RAMMB)
+	}
 	if rt != nil {
 		if v := rt.CurRSSKBVal(); v > 0 {
 			return v / 1024
