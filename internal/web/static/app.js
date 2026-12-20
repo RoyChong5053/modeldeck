@@ -155,8 +155,15 @@ function updateRow(row, e) {
   row.locked = !!e.pinned;
   r.locked = !!e.pinned;
 
+  const secondary = e.tier === "secondary";
   r.name.innerHTML = `<strong>${e.name || e.id}</strong>` +
     (e.pinned ? ' <span class="lockbadge" title="Kept warm: not unloaded while idle. A request that does not fit in VRAM/RAM still wins.">🔒</span>' : "") +
+    ` <button class="tierbadge ${secondary ? "secondary" : "primary"}" data-tier="${e.id}"` +
+    ` data-next="${secondary ? "primary" : "secondary"}"` +
+    ` title="${secondary
+      ? "Secondary: uses leftover VRAM, never evicts a resident primary model (click to make primary)"
+      : "Primary: owns the GPU and may evict idle secondary models (click to make secondary)"}">` +
+    `${secondary ? "SECONDARY" : "PRIMARY"}</button>` +
     `<div class="muted" style="font-size:12px">${e.id}` +
     ((e.aliases && e.aliases.length) ? " · " + e.aliases.join(", ") : "") + `</div>`;
 
@@ -374,6 +381,30 @@ async function lockRow(id, locked) {
   const { ok, data } = await api("POST", `/api/entries/${encodeURIComponent(id)}/lock`, { locked });
   if (!ok) log(`lock ${id} failed: ${errMsg(data)}`);
   else log(locked ? `kept warm: ${id}` : `no longer kept warm: ${id}`);
+  setTimeout(refresh, 200);
+}
+
+// tierRow switches an entry between primary and secondary. Secondary entries
+// may use leftover VRAM but never evict a resident primary model.
+async function tierRow(id, tier) {
+  const { ok, data } = await api("POST", `/api/entries/${encodeURIComponent(id)}/tier`, { tier });
+  if (!ok) log(`tier ${id} failed: ${errMsg(data)}`);
+  else log(`${id} is now ${tier}`);
+  setTimeout(refresh, 150);
+}
+
+// releaseVRAM stops every idle loaded model to free VRAM; requests in flight
+// are left alone. Locked models are included because the click is explicit.
+async function releaseVRAM() {
+  if (!confirm("Release VRAM?\nStop every idle loaded model, including locked ones?\nRequests in flight are not interrupted.")) return;
+  log("releasing idle models…");
+  const { ok, status, data } = await api("POST", "/api/release", { include_pinned: true });
+  if (!ok) {
+    log(`release VRAM failed: ${errMsg(data) || ("HTTP " + status)}`);
+    return;
+  }
+  const ids = data.released || [];
+  log(ids.length ? `released: ${ids.join(", ")}` : "nothing idle to release");
   setTimeout(refresh, 200);
 }
 
@@ -634,6 +665,13 @@ $("logclear").onclick = () => { $("logbody").textContent = ""; };
 $("logmodal").onclick = (e) => { if (e.target.id === "logmodal") closeLog(); };
 $("eventclear").onclick = (e) => { e.preventDefault(); e.stopPropagation(); $("events").textContent = ""; };
 $("copylink").onclick = (e) => { e.preventDefault(); e.stopPropagation(); copyLink(); };
+$("releasebtn").onclick = releaseVRAM;
+// the clickable tier badge toggles primary <-> secondary
+$("entries").addEventListener("click", (ev) => {
+  const b = ev.target.closest("[data-tier]");
+  if (!b) return;
+  tierRow(b.dataset.tier, b.dataset.next);
+});
 $("editclose").onclick = closeEdit;
 $("editmodal").onclick = (e) => { if (e.target.id === "editmodal") closeEdit(); };
 $("edsave").onclick = () => saveEdit(false);

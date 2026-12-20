@@ -105,7 +105,9 @@ grep -oP 'DECK_TOKEN=\K\S+' ~/modeldeck/.env
 | 按钮 | 作用 |
 |---|---|
 | **Edit** | 直接编辑这条 entry 的 **YAML 文本**（就是配置文件里那段），像 nano 改文件一样；改完「Save」写回，「Save & run」写回后重启试跑。字段名写错会被拒绝（不会静默丢弃），脚本路径不存在也会被拒绝 |
-| **🔒 Lock** | **保温**：锁住的模型空闲时**不会被 idle 自动卸载**，省掉每次从硬盘冷启动的延迟。但**不是**绝对保留：新请求来了显存/内存不够时，**锁住的模型照样被释放让位**（请求优先于保温）。要绝对不释放，用 YAML 里的 `evictable: false` |
+| **🔒 Lock** | **保温**：锁住的模型空闲时**不会被 idle 自动卸载**，省掉每次从硬盘冷启动的延迟。但**不是**绝对保留：新请求来了显存/内存不够时，**锁住的模型照样被释放让位**（请求优先于保温）。要绝对不释放，用 YAML 里的 `evictable: false`。若设置了 `evict_after_idle_s`，空闲超时后即使锁定也会被释放/驱逐 |
+| **PRIMARY / SECONDARY 徽章** | 点击切换 entry 档位（`tier`）。primary（默认，LLM）优先保留；secondary（TTS/embed/rerank）只能用剩余显存、不能驱逐 primary（除非 primary 设置了 `evict_after_idle_s` 且已空闲超时），并能被 primary 请求优先驱逐 |
+| **顶部 Release VRAM** | 立即停止所有空闲且没有在途请求的 entry（确认后包括锁定的）；不打断在途请求。适合在手动跑大模型前腾显存 |
 | **日志 / Clear** | 看某个 entry 的进程日志；「Clear」清掉当前显示 |
 | **Events 面板的「Clear」** | 清掉操作记录 |
 | **失败芯片上的 ✕** | 清掉"启动失败"状态（条目回到 stopped），否则那个红点会一直挂着 |
@@ -115,7 +117,10 @@ grep -oP 'DECK_TOKEN=\K\S+' ~/modeldeck/.env
 > 锁定 = YAML 里的 `pinned: true`。调度器（`internal/sched`）里：
 > 锁住的条目**不进 idle 回收**；但**可以被驱逐**——挑victim 时先动没锁的，
 > 实在不够了才动锁定的（同端口 lane / exclusive 冲突时也一样让位）。
-> `evictable: false` 才是"绝对不释放"。
+> `evictable: false` 才是"绝对不释放"；`evict_after_idle_s: N` 则给空闲时间
+> 设硬上限（覆盖 pinned 与 TTL），到期后可被 reaper 或 secondary 请求释放。
+> `tier: secondary` 的请求放不下时可按 entry 设 `on_no_fit: reject` 立即返回
+> 503（配合 one-api 回退到 CPU），CPU-only entry 不受 GPU VRAM 预算影响。
 
 > 配置文件里的注释**不会**被 deck 的保存抹掉：保存时只重写真正改动的那条 entry
 > （`internal/config/merge.go`，yaml.Node 合并）。想手改就直接

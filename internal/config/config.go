@@ -98,10 +98,19 @@ type Entry struct {
 	OnNoFit       string    `yaml:"on_no_fit,omitempty"`
 	Pinned        bool      `yaml:"pinned,omitempty"`
 	Priority      int       `yaml:"priority,omitempty"`
-	TogetherWith  []string  `yaml:"together_with,omitempty"`
-	MutexWith     []string  `yaml:"mutex_with,omitempty"`
-	Tags          []string  `yaml:"tags,omitempty"`
-	Stop          Stop      `yaml:"stop,omitempty"`
+	// Tier separates the workloads that own the GPU (primary, typically the
+	// LLM) from the ones that use whatever VRAM is left (secondary: TTS,
+	// embedding, reranker). A secondary request never evicts a primary entry
+	// unless that primary allows it via EvictAfterIdleS.
+	Tier string `yaml:"tier,omitempty"`
+	// EvictAfterIdleS is an optional idle limit for a primary entry: after
+	// this many seconds without a request it may be unloaded (and evicted by
+	// a secondary request). 0 means never; pinned entries are kept warm.
+	EvictAfterIdleS int      `yaml:"evict_after_idle_s,omitempty"`
+	TogetherWith    []string `yaml:"together_with,omitempty"`
+	MutexWith       []string `yaml:"mutex_with,omitempty"`
+	Tags            []string `yaml:"tags,omitempty"`
+	Stop            Stop     `yaml:"stop,omitempty"`
 }
 
 // DisplayName returns Name, falling back to ID.
@@ -141,6 +150,18 @@ func (e *Entry) TTLSeconds(def int) int {
 	}
 	return *e.TTL
 }
+
+// TierOr returns the effective tier: entries without an explicit tier are
+// primary, which keeps existing configs behaving as before.
+func (e *Entry) TierOr() string {
+	if e.Tier == "" {
+		return "primary"
+	}
+	return e.Tier
+}
+
+// IsSecondary reports whether this entry is secondary (may not evict primary).
+func (e *Entry) IsSecondary() bool { return e.TierOr() == "secondary" }
 
 func (e *Entry) StopGrace() int {
 	if e.Stop.GraceS <= 0 {
@@ -321,6 +342,14 @@ func (c *Config) Validate() error {
 		case "", "queue", "reject":
 		default:
 			return fmt.Errorf("entry %q: on_no_fit must be queue or reject, got %q", e.ID, e.OnNoFit)
+		}
+		switch e.Tier {
+		case "", "primary", "secondary":
+		default:
+			return fmt.Errorf("entry %q: tier must be primary or secondary, got %q", e.ID, e.Tier)
+		}
+		if e.EvictAfterIdleS < 0 {
+			return fmt.Errorf("entry %q: evict_after_idle_s must be >= 0", e.ID)
 		}
 		models := append([]string{e.ID}, e.Aliases...)
 		for _, m := range models {

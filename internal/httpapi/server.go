@@ -123,6 +123,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request, rel string) {
 		writeJSON(w, http.StatusOK, s.statusPayload(r.RemoteAddr))
 	case "mem":
 		writeJSON(w, http.StatusOK, s.memPayload())
+	case "release":
+		s.releaseIdle(w, r)
 	case "scan":
 		s.scanHandler(w, r)
 	case "config":
@@ -164,6 +166,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request, rel string) {
 			s.pin(w, r, id)
 		case "lock":
 			s.pin(w, r, id)
+		case "tier":
+			s.setTier(w, r, id)
 		case "reset":
 			s.reset(w, r, id)
 		case "config":
@@ -358,6 +362,82 @@ func (s *Server) pin(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "pinned": want, "locked": want})
+}
+
+// setTier switches an entry between primary and secondary. The tier is
+// persisted: secondary entries are the ones allowed to use leftover VRAM but
+// not to evict a resident primary model.
+func (s *Server) setTier(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		writeAPIErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if _, ok := s.reg.ByID(id); !ok {
+		writeAPIErr(w, http.StatusNotFound, "unknown entry "+id)
+		return
+	}
+	var body struct {
+		Tier      string `json:"tier"`
+		Secondary *bool  `json:"secondary"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeAPIErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	tier := strings.TrimSpace(body.Tier)
+	if tier == "" && body.Secondary != nil {
+		if *body.Secondary {
+			tier = "secondary"
+		} else {
+			tier = "primary"
+		}
+	}
+	if tier != "primary" && tier != "secondary" {
+		writeAPIErr(w, http.StatusBadRequest, "tier must be primary or secondary")
+		return
+	}
+	if err := s.commitEntries(func(list []*config.Entry) ([]*config.Entry, error) {
+		for _, x := range list {
+			if x.ID == id {
+				x.Tier = tier
+			}
+		}
+		return list, nil
+	}); err != nil {
+		writeAPIErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "tier": tier})
+}
+
+// releaseIdle is the manual "release VRAM" button: it stops every loaded
+// entry that is idle. Locked (pinned) entries are included only when the
+// caller explicitly asks for it, and an entry serving a request is never
+// interrupted.
+func (s *Server) releaseIdle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAPIErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var body struct {
+		IncludePinned *bool `json:"include_pinned"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	includePinned := false
+	if body.IncludePinned != nil {
+		includePinned = *body.IncludePinned
+	}
+	run := func() []string { return s.sch.ReleaseIdle(includePinned) }
+	if r.URL.Query().Get("async") == "1" {
+		go func() {
+			ids := run()
+			fmt.Printf("[api] released %d idle entr(y/ies): %v\n", len(ids), ids)
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted"})
+		return
+	}
+	ids := run()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "released": ids})
 }
 
 // reset clears a failed state so a stale error does not stick to the entry

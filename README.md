@@ -188,7 +188,28 @@ Three layers, all UI/API-configurable:
    `manual_resources: true`). `budgets.*_reserve_mb` is kept free.
 3. **Soft — preferences.** `priority` (lower evicted first), `pinned` (kept warm: not
    unloaded while idle, but released when a request needs the room), `evictable`
-   (`false` = never evicted), `together_with`.
+   (`false` = never evicted), `together_with`, `tier` (`primary` / `secondary`).
+
+### Tiers: primary vs secondary
+
+`tier` is a manual per-entry setting (the WebUI shows a clickable PRIMARY / SECONDARY
+badge on each row). Entries without a tier are `primary`, so existing configs keep their
+behaviour.
+
+- A **secondary** request (TTS, embedding, reranker, …) may use any VRAM that fits, and
+  can coexist with a resident primary model. It **never evicts a resident primary** unless
+  that primary explicitly sets `evict_after_idle_s` and has been idle that long.
+- A **primary** request (the LLM) may evict idle secondary entries first, then idle
+  primaries as before.
+- Secondary GPU entries should set `on_no_fit: reject` so a VRAM shortage returns `503`
+  immediately instead of queueing; that is what lets one-api fall back to a CPU channel.
+- A pure CPU entry (placement `cpu`, no VRAM of its own) is not subject to the VRAM
+  budget, only to RAM. CUDA low-vram entries that declare a small `vram_mb` still are.
+- `evict_after_idle_s: N` overrides both the lock and the TTL for an idle entry: after N
+  idle seconds it may be unloaded by the reaper or evicted by a secondary request. 0
+  (the default) means never for a locked primary.
+- **Release VRAM** in the top bar stops every loaded entry that is idle (including locked
+  ones, after confirmation); entries with requests in flight are never interrupted.
 
 When a request needs memory that a *busy* entry holds, the request **waits** (FIFO queue
 up to `queue_timeout`) instead of interrupting the in-flight request. Only idle, evictable
@@ -287,6 +308,8 @@ GET    /api/config                         # the whole config file as text
 POST   /api/config/reload                  # re-read the config file from disk
 POST   /api/entries/{id}/start|stop|restart [?async=1]
 POST   /api/entries/{id}/lock              {"locked": true}   # keep warm (idle-proof)
+POST   /api/entries/{id}/tier              {"tier": "secondary"}   # primary | secondary
+POST   /api/release                        {"include_pinned": true}   # release idle VRAM
 POST   /api/entries/{id}/reset             # clear a stale "failed" state
 POST   /api/entries/{id}/ttl               {"ttl": 900}
 GET    /api/entries/{id}/logs?tail=200
@@ -319,7 +342,8 @@ entries:
     ttl
     placement: gpu|cpu|hybrid
     resources: { vram_mb, ram_mb }, manual_resources
-    exclusive, evictable, evict_others, on_no_fit, pinned, priority, together_with, mutex_with, tags
+    exclusive, evictable, evict_others, on_no_fit, pinned, priority, tier, evict_after_idle_s
+    together_with, mutex_with, tags
     stop: { grace_s, hook }
 ```
 

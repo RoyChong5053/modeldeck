@@ -141,21 +141,23 @@ func (rt *Runtime) Pgid() int {
 
 // Snapshot is a JSON-friendly view for the API/UI.
 type Snapshot struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Script    string   `json:"script"`
-	Mode      string   `json:"mode"`
-	Host      string   `json:"host"`
-	Port      int      `json:"port"`
-	Aliases   []string `json:"aliases"`
-	Tags      []string `json:"tags"`
-	Placement string   `json:"placement"`
-	State     State    `json:"state"`
-	TTL       int      `json:"ttl"`
-	Pinned    bool     `json:"pinned"`
-	Evictable bool     `json:"evictable"`
-	Exclusive bool     `json:"exclusive"`
-	Priority  int      `json:"priority"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Script          string   `json:"script"`
+	Mode            string   `json:"mode"`
+	Host            string   `json:"host"`
+	Port            int      `json:"port"`
+	Aliases         []string `json:"aliases"`
+	Tags            []string `json:"tags"`
+	Placement       string   `json:"placement"`
+	State           State    `json:"state"`
+	TTL             int      `json:"ttl"`
+	Pinned          bool     `json:"pinned"`
+	Evictable       bool     `json:"evictable"`
+	Exclusive       bool     `json:"exclusive"`
+	Priority        int      `json:"priority"`
+	Tier            string   `json:"tier"`
+	EvictAfterIdleS int      `json:"evict_after_idle_s"`
 
 	PID       int       `json:"pid"`
 	StartedAt time.Time `json:"started_at"`
@@ -178,21 +180,23 @@ func (rt *Runtime) Snapshot(defTTL int) Snapshot {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	return Snapshot{
-		ID:        rt.Entry.ID,
-		Name:      rt.Entry.DisplayName(),
-		Script:    rt.Entry.Script,
-		Mode:      rt.Entry.Mode,
-		Host:      rt.Entry.HostOr(),
-		Port:      rt.Entry.Port,
-		Aliases:   append([]string(nil), rt.Entry.Aliases...),
-		Tags:      append([]string(nil), rt.Entry.Tags...),
-		Placement: rt.Entry.Placement,
-		State:     rt.state,
-		TTL:       rt.Entry.TTLSeconds(defTTL),
-		Pinned:    rt.Entry.Pinned,
-		Evictable: rt.Entry.EvictableOK(),
-		Exclusive: rt.Entry.Exclusive,
-		Priority:  rt.Entry.Priority,
+		ID:              rt.Entry.ID,
+		Name:            rt.Entry.DisplayName(),
+		Script:          rt.Entry.Script,
+		Mode:            rt.Entry.Mode,
+		Host:            rt.Entry.HostOr(),
+		Port:            rt.Entry.Port,
+		Aliases:         append([]string(nil), rt.Entry.Aliases...),
+		Tags:            append([]string(nil), rt.Entry.Tags...),
+		Placement:       rt.Entry.Placement,
+		State:           rt.state,
+		TTL:             rt.Entry.TTLSeconds(defTTL),
+		Pinned:          rt.Entry.Pinned,
+		Evictable:       rt.Entry.EvictableOK(),
+		Exclusive:       rt.Entry.Exclusive,
+		Priority:        rt.Entry.Priority,
+		Tier:            rt.Entry.TierOr(),
+		EvictAfterIdleS: rt.Entry.EvictAfterIdleS,
 
 		PID:       rt.pid,
 		StartedAt: rt.startedAt,

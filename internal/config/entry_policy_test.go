@@ -42,3 +42,51 @@ entries:
 		t.Fatalf("cloned evict_others should stay false")
 	}
 }
+
+func TestEntryTierAndIdleEvict(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "entries.yaml")
+	const raw = `version: 1
+entries:
+  - id: llm
+    script: /bin/true
+    port: 12888
+    pinned: true
+    evict_after_idle_s: 7200
+  - id: tts
+    script: /bin/true
+    port: 11441
+    placement: gpu
+    tier: secondary
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	llm, tts := cfg.Entries[0], cfg.Entries[1]
+	if llm.TierOr() != "primary" {
+		t.Fatalf("empty tier should resolve to primary, got %q", llm.TierOr())
+	}
+	if llm.IsSecondary() {
+		t.Fatalf("empty tier must not be secondary")
+	}
+	if llm.EvictAfterIdleS != 7200 {
+		t.Fatalf("evict_after_idle_s = %d, want 7200", llm.EvictAfterIdleS)
+	}
+	if !tts.IsSecondary() {
+		t.Fatalf("tts tier = %q, want secondary", tts.Tier)
+	}
+
+	bad := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(bad, []byte("version: 1\nentries:\n  - id: x\n    script: /bin/true\n    port: 1234\n    tier: gold\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(bad); err == nil {
+		t.Fatalf("expected invalid tier to be rejected")
+	}
+}

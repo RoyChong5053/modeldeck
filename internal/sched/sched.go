@@ -157,6 +157,46 @@ func (s *Scheduler) Release(rt *runtime.Runtime) {
 	s.mu.Unlock()
 }
 
+// ReleaseIdle stops every loaded entry that is not serving a request right
+// now. It is the manual "release VRAM" path: locked entries are only stopped
+// when includePinned is true, and an entry that becomes busy is skipped.
+func (s *Scheduler) ReleaseIdle(includePinned bool) []string {
+	var stopped []string
+	for _, rt := range s.sup.List() {
+		if rt.State() != runtime.StateReady || rt.Inflight() > 0 {
+			continue
+		}
+		e := rt.Entry
+		if e.Pinned && !includePinned {
+			continue
+		}
+		s.mu.Lock()
+		if _, busy := s.reserved[e.ID]; busy {
+			s.mu.Unlock()
+			continue
+		}
+		// Re-check under the lock: Acquire takes the same lock to raise
+		// inflight, so checking here closes the window between the first
+		// inflight read and marking the entry as stopping.
+		if rt.Inflight() > 0 {
+			s.mu.Unlock()
+			continue
+		}
+		s.reserved[e.ID] = reservation{kind: "stopping", entry: e, vram: liveVRAM(rt), ram: liveRAM(rt), port: e.Port}
+		s.broadcastLocked()
+		s.mu.Unlock()
+
+		_ = s.sup.Stop(e.ID)
+
+		s.mu.Lock()
+		delete(s.reserved, e.ID)
+		s.broadcastLocked()
+		s.mu.Unlock()
+		stopped = append(stopped, e.ID)
+	}
+	return stopped
+}
+
 // Stop stops an entry through the scheduler so waiters are woken.
 func (s *Scheduler) Stop(id string) {
 	rt := s.sup.Get(id)
@@ -202,16 +242,18 @@ func (s *Scheduler) reap() {
 		}
 		e := rt.Entry
 		// A locked entry is never reaped for being idle: that is the whole
-		// point of locking it (no reloading from disk). It is still released
-		// when a request needs the memory — see pickVictim.
-		if e.Pinned || rt.Inflight() > 0 {
+		// point of locking it (no reloading from disk). EvictAfterIdleS is an
+		// explicit idle limit that overrides both the lock and the TTL: a
+		// primary model can be told "unload me after N idle seconds" without
+		// unlocking it.
+		if rt.Inflight() > 0 {
 			continue
 		}
-		ttl := e.TTLSeconds(def)
-		if ttl <= 0 {
+		limitS := idleLimitSeconds(e, def)
+		if limitS <= 0 {
 			continue
 		}
-		if time.Since(rt.LastUsed()) < time.Duration(ttl)*time.Second {
+		if time.Since(rt.LastUsed()) < time.Duration(limitS)*time.Second {
 			continue
 		}
 		s.mu.Lock()
@@ -381,8 +423,14 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 	}
 	ev := entryVRAM(e, s.sup.Get(e.ID))
 	er := entryRAM(e, s.sup.Get(e.ID))
+	// A pure CPU entry (no VRAM of its own, placement cpu) is not subject to
+	// the VRAM budget. Without this, a GPU entry that grew past the budget
+	// would make every CPU-only request fail even though it needs no VRAM.
+	// Entries that declare VRAM — including CUDA low-vram entries with a
+	// small measured footprint — still go through the VRAM check.
+	needsV := ev > 0 || e.Placement == "gpu"
 
-	for (useV && usageV+ev > budgetV) || (useR && usageR+er > budgetR) {
+	for (needsV && useV && usageV+ev > budgetV) || (useR && usageR+er > budgetR) {
 		cand, found := s.pickVictim(occ, victim, e)
 		if !found {
 			return nil, false, "insufficient memory and no idle evictable entry"
@@ -422,12 +470,24 @@ func (s *Scheduler) pickVictim(occ []occupant, victim map[string]bool, e *config
 		if contains(e.TogetherWith, o.id) {
 			continue
 		}
+		// A secondary request must not evict a resident primary model. The
+		// only exception is an explicit idle limit on that primary: once it
+		// has been idle for EvictAfterIdleS seconds it may be released.
+		if e.IsSecondary() && !o.entry.IsSecondary() {
+			limit := o.entry.EvictAfterIdleS
+			if limit <= 0 || time.Since(o.last) < time.Duration(limit)*time.Second {
+				continue
+			}
+		}
 		cands = append(cands, o)
 	}
 	if len(cands) == 0 {
 		return occupant{}, false
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].entry.IsSecondary() != cands[j].entry.IsSecondary() {
+			return cands[i].entry.IsSecondary()
+		}
 		if cands[i].entry.Priority != cands[j].entry.Priority {
 			return cands[i].entry.Priority < cands[j].entry.Priority
 		}
@@ -437,6 +497,20 @@ func (s *Scheduler) pickVictim(occ []occupant, victim map[string]bool, e *config
 		return cands[i].last.Before(cands[j].last)
 	})
 	return cands[0], true
+}
+
+// idleLimitSeconds resolves how long an idle loaded entry may stay in memory.
+// EvictAfterIdleS is an explicit limit that overrides both the lock and the
+// TTL; a locked entry without one is never reaped (0), and an ordinary entry
+// falls back to its TTL.
+func idleLimitSeconds(e *config.Entry, def int) int {
+	if e.EvictAfterIdleS > 0 {
+		return e.EvictAfterIdleS
+	}
+	if e.Pinned {
+		return 0
+	}
+	return e.TTLSeconds(def)
 }
 
 func liveVRAM(rt *runtime.Runtime) int64 {

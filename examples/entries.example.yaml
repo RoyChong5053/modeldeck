@@ -30,6 +30,8 @@ entries:
     ttl: 900
     placement: gpu
     priority: 10
+    # tier defaults to primary (the LLM). Uncomment to let idle time unload it
+    # even when pinned: evict_after_idle_s: 600
     tags: [chat, gpu, gemma4]
 
   - id: lfm-24b
@@ -50,6 +52,9 @@ entries:
     ready: { type: http, path: /health, timeout: 180 }
     ttl: 600
     placement: cpu
+    tier: secondary            # may not evict a resident primary LLM
+    on_no_fit: reject          # return 503 immediately instead of queueing
+    evict_others: false
     tags: [embed, cpu]
 
   - id: rerank-jina-cpu
@@ -60,6 +65,9 @@ entries:
     ready: { type: http, path: /health, timeout: 180 }
     ttl: 600
     placement: cpu
+    tier: secondary
+    on_no_fit: reject
+    evict_others: false
     tags: [rerank, cpu]
 
   # ---- ASR / TTS ----
