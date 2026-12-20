@@ -123,6 +123,23 @@ func TestDesktopWithinReserveDoesNotDoubleCharge(t *testing.T) {
 	}
 }
 
+// The driver keeps a gap between total and used+free (e.g. 8188 total,
+// 497 used, 7353 free: 338MB reserved). That gap is not external usage and
+// must not eat into the reserve allowance, otherwise a 7214MB model that
+// previously ran is refused on an empty card.
+func TestDriverReservedGapIsNotExternalUsage(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	// Actual numbers from the RTX 4060 Laptop with the desktop idle.
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7353, UsedMB: 497}
+	qwen4 := &config.Entry{ID: "qwen4", Placement: "gpu"} // learned 7214
+
+	if _, ok, msg := s.planForLocked(qwen4, nil, gpu, 24581, 27735, 7214, 18102); !ok {
+		t.Fatalf("driver-reserved VRAM must not block a fitting model: %s", msg)
+	}
+}
+
 // Usage beyond the reserve allowance eats into what is left for models: the
 // per-process sum says "fits" (7166 + 100 ≤ 7688), but the card really only
 // has 300MB free because something non-deck took 722MB.

@@ -456,16 +456,22 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 	// measurement already shows what the system actually uses, so subtracting
 	// the reserve again would double-charge it. Only usage *beyond* the
 	// allowance eats into what is left for models:
-	//   external = (total - free) - deck-managed usage
+	//   external = used - deck-managed usage
 	//   avail    = free - max(0, external - reserve)
+	// Use nvidia-smi's `memory.used` for external usage rather than
+	// (total - free): on NVIDIA cards the driver reserves a chunk of VRAM that
+	// is in neither `used` nor `free` (e.g. ~338MB on an 8188MB laptop GPU).
+	// Counting that reserved gap as external usage made a model that fits
+	// look oversized on an otherwise empty card.
 	// Without free-memory telemetry the legacy total-minus-reserve vs
 	// resident-sum check applies as before.
 	var (
-		useV, useR     bool
-		freeV, freeR   bool // budgets come from actual free memory
-		availV, availR int64
-		usageV, usageR int64 // what the deck-managed residents occupy
-		allV, allR     int64 // incl. victims-to-be, for the external estimate
+		useV, useR       bool
+		freeV, freeR     bool // budgets come from actual free memory
+		availV, availR   int64
+		usageV, usageR   int64 // what the deck-managed residents occupy
+		allV, allR       int64 // incl. victims-to-be, for the external estimate
+		victimV, victimR int64
 	)
 	if gpu.OK && gpu.TotalMB > 0 {
 		useV = true
@@ -482,6 +488,8 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 		allV += o.vram
 		allR += o.ram
 		if victim[o.id] {
+			victimV += o.vram
+			victimR += o.ram
 			continue
 		}
 		usageV += o.vram
@@ -491,11 +499,19 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 		availV = int64(gpu.TotalMB) - int64(s.cfg.Budgets.VRAMReserveMB)
 		if freeV {
 			availV = int64(gpu.FreeMB)
-			// Victims are about to be released: they are not part of the
-			// system's share of the card.
-			if ext := int64(gpu.TotalMB-gpu.FreeMB) - allV; ext > int64(s.cfg.Budgets.VRAMReserveMB) {
+			// External usage is what non-deck processes hold according to
+			// nvidia-smi. Prefer UsedMB: Total-Free also includes the
+			// driver-reserved gap, which is not usable but is not usage.
+			extUsed := int64(gpu.UsedMB)
+			if extUsed <= 0 {
+				extUsed = int64(gpu.TotalMB) - int64(gpu.FreeMB)
+			}
+			if ext := extUsed - allV; ext > int64(s.cfg.Budgets.VRAMReserveMB) {
 				availV -= ext - int64(s.cfg.Budgets.VRAMReserveMB)
 			}
+			// Victims are about to be released: their memory is still in
+			// FreeMB's complement, but will be available for this start.
+			availV += victimV
 			for _, o := range occ {
 				if victim[o.id] || o.kind != "starting" {
 					continue
@@ -512,6 +528,7 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 			if ext := memTotalMB - memAvailMB - allR; ext > int64(s.cfg.Budgets.RAMReserveMB) {
 				availR -= ext - int64(s.cfg.Budgets.RAMReserveMB)
 			}
+			availR += victimR
 			for _, o := range occ {
 				if victim[o.id] || o.kind != "starting" {
 					continue
