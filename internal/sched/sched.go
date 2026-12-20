@@ -449,58 +449,77 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 	// desktop session and under-declared entries, and it misses all of it
 	// (the classic "sum fits, load OOMs"). Free memory already excludes
 	// everything that is running, so only reservations whose process has not
-	// allocated yet (kind "starting") need subtracting. Without telemetry we
-	// fall back to the legacy total-minus-reserve vs resident-sum check.
+	// allocated yet (kind "starting") need subtracting.
+	//
+	// Reserve semantics: budgets.*_reserve_mb is the system's allowance (the
+	// desktop and anything else modeldeck does not manage). The free-memory
+	// measurement already shows what the system actually uses, so subtracting
+	// the reserve again would double-charge it. Only usage *beyond* the
+	// allowance eats into what is left for models:
+	//   external = (total - free) - deck-managed usage
+	//   avail    = free - max(0, external - reserve)
+	// Without free-memory telemetry the legacy total-minus-reserve vs
+	// resident-sum check applies as before.
 	var (
 		useV, useR     bool
 		freeV, freeR   bool // budgets come from actual free memory
 		availV, availR int64
-		usageV, usageR int64 // legacy mode: what the residents occupy
+		usageV, usageR int64 // what the deck-managed residents occupy
+		allV, allR     int64 // incl. victims-to-be, for the external estimate
 	)
 	if gpu.OK && gpu.TotalMB > 0 {
 		useV = true
 		freeV = gpu.FreeMB > 0
-		if freeV {
-			availV = int64(gpu.FreeMB) - int64(s.cfg.Budgets.VRAMReserveMB)
-		} else {
-			availV = int64(gpu.TotalMB) - int64(s.cfg.Budgets.VRAMReserveMB)
-		}
 	}
 	freeR = memAvailMB > 0
-	if freeR {
+	if freeR || memTotalMB > 0 {
 		useR = true
-		availR = memAvailMB - int64(s.cfg.Budgets.RAMReserveMB)
-	} else if memTotalMB > 0 {
-		useR = true
-		availR = memTotalMB - int64(s.cfg.Budgets.RAMReserveMB)
+		if !freeR {
+			availR = memTotalMB - int64(s.cfg.Budgets.RAMReserveMB)
+		}
 	}
 	for _, o := range occ {
+		allV += o.vram
+		allR += o.ram
 		if victim[o.id] {
 			continue
 		}
 		usageV += o.vram
 		usageR += o.ram
 	}
-	if useV && !freeV {
-		availV -= usageV // legacy mode: residents are not part of the budget yet
-	}
-	if useR && !freeR {
-		availR -= usageR
-	}
-	if freeV {
-		for _, o := range occ {
-			if victim[o.id] || o.kind != "starting" {
-				continue
+	if useV {
+		availV = int64(gpu.TotalMB) - int64(s.cfg.Budgets.VRAMReserveMB)
+		if freeV {
+			availV = int64(gpu.FreeMB)
+			// Victims are about to be released: they are not part of the
+			// system's share of the card.
+			if ext := int64(gpu.TotalMB-gpu.FreeMB) - allV; ext > int64(s.cfg.Budgets.VRAMReserveMB) {
+				availV -= ext - int64(s.cfg.Budgets.VRAMReserveMB)
 			}
-			availV -= o.vram // not visible in the free-memory sample yet
+			for _, o := range occ {
+				if victim[o.id] || o.kind != "starting" {
+					continue
+				}
+				availV -= o.vram // not visible in the free-memory sample yet
+			}
+		} else {
+			availV -= usageV // legacy mode: residents are not part of the budget yet
 		}
 	}
-	if freeR {
-		for _, o := range occ {
-			if victim[o.id] || o.kind != "starting" {
-				continue
+	if useR {
+		if freeR {
+			availR = memAvailMB
+			if ext := memTotalMB - memAvailMB - allR; ext > int64(s.cfg.Budgets.RAMReserveMB) {
+				availR -= ext - int64(s.cfg.Budgets.RAMReserveMB)
 			}
-			availR -= o.ram
+			for _, o := range occ {
+				if victim[o.id] || o.kind != "starting" {
+					continue
+				}
+				availR -= o.ram
+			}
+		} else {
+			availR -= usageR
 		}
 	}
 	// A pure CPU entry (no VRAM of its own, placement cpu) is not subject to
@@ -513,6 +532,9 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 	for (needsV && useV && ev > availV) || (useR && er > availR) {
 		cand, found := s.pickVictim(occ, victim, e)
 		if !found {
+			if ev == 0 && e.Placement == "gpu" {
+				return nil, false, "unknown VRAM and not enough idle GPU occupants to clear the way"
+			}
 			return nil, false, "insufficient memory and no idle evictable entry"
 		}
 		victim[cand.id] = true

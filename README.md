@@ -184,10 +184,12 @@ Three layers, all UI/API-configurable:
 1. **Hard — port uniqueness (lane).** Entries that share a port can never run together.
    An entry can also declare `exclusive: true` (runs alone) or `mutex_with: [ids]`.
 2. **Resource — measured budgets.** VRAM is sampled via `nvidia-smi`, RAM via
-   `/proc`. The budget is planned against the card's **actual free memory**
-   (minus `budgets.*_reserve_mb`), not a sum of declared footprints — so the
-   desktop session and under-declared entries are accounted for instead of
-   causing an OOM mid-load. Peaks measured on each run are persisted to
+   `/proc`. The budget is planned against the card's **actual free memory**,
+   not a sum of declared footprints — so the desktop session and
+   under-declared entries are accounted for instead of causing an OOM
+   mid-load. `budgets.*_reserve_mb` is the system's allowance: non-deck usage
+   within it is not charged twice, only usage beyond it eats into what is
+   left for models. Peaks measured on each run are persisted to
    `state_dir/measurements.json` and reused by later plans; they are
    invalidated automatically when the launch script changes. A record never
    overrides `manual_resources` — the hand-written value stays the

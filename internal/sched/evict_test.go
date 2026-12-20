@@ -43,7 +43,7 @@ func TestUnknownGPURequestEvictsIdleGPUOccupants(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 6400, UsedMB: 1788}
 
 	victims, ok, msg := s.planForLocked(&config.Entry{ID: "qwen4", Placement: "gpu"},
-		occ, gpu, 30000, 64000, 0, 0)
+		occ, gpu, 30000, 32000, 0, 0)
 	if !ok {
 		t.Fatalf("unknown-VRAM request must be allowed to clear the way, got no_fit: %s", msg)
 	}
@@ -74,7 +74,7 @@ func TestUnknownGPURequestSparesBusyOccupant(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 6400, UsedMB: 1788}
 
 	victims, ok, msg := s.planForLocked(&config.Entry{ID: "qwen4", Placement: "gpu"},
-		occ, gpu, 30000, 64000, 0, 0)
+		occ, gpu, 30000, 32000, 0, 0)
 	if !ok {
 		t.Fatalf("expected start to proceed, got no_fit: %s", msg)
 	}
@@ -98,7 +98,7 @@ func TestUnknownGPURequestRefusedOnTightCard(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 900, UsedMB: 7288}
 
 	_, ok, msg := s.planForLocked(&config.Entry{ID: "qwen4", Placement: "gpu"},
-		occ, gpu, 30000, 64000, 0, 0)
+		occ, gpu, 30000, 32000, 0, 0)
 	if ok {
 		t.Fatal("unknown-VRAM load on a tight card must be refused, not started")
 	}
@@ -107,29 +107,41 @@ func TestUnknownGPURequestRefusedOnTightCard(t *testing.T) {
 	}
 }
 
-// The rerank incident: the per-process sum says "fits" (7312 + 240 ≤ 7688),
-// but the card's real free memory does not. The free-memory budget must
-// refuse (or evict) instead of starting a load that OOMs.
-func TestFreeMemoryBudgetCatchesUnderdeclaredResident(t *testing.T) {
+// The 2026-12-20 regression: the desktop session fits inside the reserve
+// allowance, so the free-memory budget must not charge it a second time —
+// qwen4 (learned 7214MB) has to start on a nearly empty 8188MB card.
+func TestDesktopWithinReserveDoesNotDoubleCharge(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	// ~488MB used by the desktop, nothing deck-managed running.
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7700, UsedMB: 488}
+	qwen4 := &config.Entry{ID: "qwen4", Placement: "gpu"} // learned 7214
+
+	if _, ok, msg := s.planForLocked(qwen4, nil, gpu, 30000, 32000, 7214, 0); !ok {
+		t.Fatalf("desktop within reserve must not block the model: %s", msg)
+	}
+}
+
+// Usage beyond the reserve allowance eats into what is left for models: the
+// per-process sum says "fits" (7166 + 100 ≤ 7688), but the card really only
+// has 300MB free because something non-deck took 722MB.
+func TestExternalOverageBeyondReserveRefuses(t *testing.T) {
 	t.Parallel()
 
 	s := testScheduler()
 	llm := &config.Entry{ID: "qwen4", Placement: "gpu",
 		ManualRes: true, Resources: config.Resources{VRAMMB: 7166}}
-	embed := &config.Entry{ID: "embed", Tier: "secondary", Placement: "gpu",
-		ManualRes: true, Resources: config.Resources{VRAMMB: 146}}
-	occ := []occupant{
-		gpuOcc("qwen4", llm, 7166),
-		gpuOcc("embed", embed, 146),
-	}
-	// 8188 total, ~450MB desktop + residents: only 408MB really free.
-	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 408, UsedMB: 7780}
+	occ := []occupant{gpuOcc("qwen4", llm, 7166)}
+	// used 7888 = qwen4 7166 + 722MB of non-deck usage (> 500 reserve).
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 300, UsedMB: 7888}
 	rerank := &config.Entry{ID: "jina-rerank", Tier: "secondary", Placement: "gpu",
-		ManualRes: true, Resources: config.Resources{VRAMMB: 240}} // under-declared
+		ManualRes: true, Resources: config.Resources{VRAMMB: 100}}
 
-	_, ok, _ := s.planForLocked(rerank, occ, gpu, 30000, 64000, 240, 240)
-	if ok {
-		t.Fatal("under-declared resident: free-memory budget must refuse, not start into OOM")
+	// avail = 300 - (722-500) = 78 < 100, and the resident primary cannot be
+	// evicted by a secondary request: refuse instead of OOMing.
+	if _, ok, _ := s.planForLocked(rerank, occ, gpu, 30000, 32000, 100, 100); ok {
+		t.Fatal("external usage beyond the reserve must reduce availability")
 	}
 }
 
@@ -147,12 +159,12 @@ func TestFreeMemoryBudgetEvictsIdleSecondaryToFit(t *testing.T) {
 		gpuOcc("qwen4", llm, 7166),
 		gpuOcc("embed", embed, 146),
 	}
-	// 2000MB free: a 1600MB request fits only after the embed is released.
-	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 2000, UsedMB: 6188}
+	// 1500MB free: a 1600MB request fits only after the embed is released.
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 1500, UsedMB: 6688}
 	newbie := &config.Entry{ID: "new-gpu", Placement: "gpu",
 		ManualRes: true, Resources: config.Resources{VRAMMB: 1600}}
 
-	victims, ok, msg := s.planForLocked(newbie, occ, gpu, 30000, 64000, 1600, 0)
+	victims, ok, msg := s.planForLocked(newbie, occ, gpu, 30000, 32000, 1600, 0)
 	if !ok {
 		t.Fatalf("expected eviction to make room, got no_fit: %s", msg)
 	}
@@ -175,14 +187,14 @@ func TestLegacyBudgetWithoutFreeTelemetry(t *testing.T) {
 		ManualRes: true, Resources: config.Resources{VRAMMB: 400}}
 
 	// 7166 + 400 ≤ 8188-500 = 7688: fits without eviction.
-	if _, ok, _ := s.planForLocked(newbie, occ, gpu, 30000, 64000, 400, 0); !ok {
+	if _, ok, _ := s.planForLocked(newbie, occ, gpu, 30000, 32000, 400, 0); !ok {
 		t.Fatal("legacy budget: 7566 ≤ 7688 should fit")
 	}
 	big := &config.Entry{ID: "big-gpu", Tier: "secondary", Placement: "gpu",
 		ManualRes: true, Resources: config.Resources{VRAMMB: 600}}
 	// 7166 + 600 > 7688: does not fit, and a secondary request may not
 	// evict the resident primary — must be refused.
-	if _, ok, _ := s.planForLocked(big, occ, gpu, 30000, 64000, 600, 0); ok {
+	if _, ok, _ := s.planForLocked(big, occ, gpu, 30000, 32000, 600, 0); ok {
 		t.Fatal("legacy budget: 7766 > 7688 should not fit")
 	}
 }
