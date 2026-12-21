@@ -177,11 +177,23 @@ func (s *Service) handleRun(w http.ResponseWriter, r *http.Request) {
 	s.forward(w, r, e.BaseURL(), "/run/"+id)
 }
 
+// ErrCodeDeckBusy is the machine-readable code modeldeck uses when it is
+// temporarily unable to take a request (entry saturated, or cannot start under
+// the current VRAM/RAM budget). one-api recognizes it and treats the 503 as a
+// capacity signal: fail over to another channel, do not penalize this one.
+const ErrCodeDeckBusy = "deck_busy"
+
 func (s *Service) acquireError(w http.ResponseWriter, err error) {
+	var busy *sched.BusyError
+	if errors.As(err, &busy) {
+		w.Header().Set("Retry-After", "5")
+		writeErrCode(w, http.StatusServiceUnavailable, ErrCodeDeckBusy, busy.Error())
+		return
+	}
 	var nf *sched.NoFitError
 	if errors.As(err, &nf) {
 		w.Header().Set("Retry-After", "5")
-		writeErr(w, http.StatusServiceUnavailable, nf.Error())
+		writeErrCode(w, http.StatusServiceUnavailable, ErrCodeDeckBusy, nf.Error())
 		return
 	}
 	if errors.Is(err, context.Canceled) {
@@ -433,4 +445,13 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 		return
 	}
 	writeJSON(w, code, map[string]any{"error": map[string]any{"message": msg, "type": "modeldeck_error"}})
+}
+
+// writeErrCode is writeErr with a machine-readable error code, so a scheduler
+// in front (one-api) can tell "busy, try another node" apart from a real fault.
+func writeErrCode(w http.ResponseWriter, code int, errCode, msg string) {
+	if code == 499 {
+		return
+	}
+	writeJSON(w, code, map[string]any{"error": map[string]any{"message": msg, "type": "modeldeck_error", "code": errCode}})
 }

@@ -27,6 +27,21 @@ type NoFitError struct{ Reason string }
 
 func (e *NoFitError) Error() string { return "cannot start: " + e.Reason }
 
+// BusyError is returned when an entry is already serving its maximum number
+// of concurrent requests (Entry.MaxInflight). It is a capacity signal, not a
+// fault: the proxy answers 503 + Retry-After + code "deck_busy" so the
+// scheduler in front (one-api) fails over to another channel instead of
+// letting the request hang inside a serial llama.cpp queue until it times out.
+type BusyError struct {
+	Entry    string
+	Inflight int64
+	Limit    int
+}
+
+func (e *BusyError) Error() string {
+	return fmt.Sprintf("model busy: %s has %d/%d requests in flight", e.Entry, e.Inflight, e.Limit)
+}
+
 // Scheduler enforces the three-layer constraints (port, resources, preferences)
 // and owns the idle-TTL reaper.
 type Scheduler struct {
@@ -79,6 +94,17 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 		}
 
 		if rt := s.sup.Get(e.ID); rt != nil && rt.State() == runtime.StateReady {
+			// Admission control: a ready but saturated entry says "busy" now
+			// (503 deck_busy) instead of accepting a request it can only
+			// queue behind the current one. The check and the increment both
+			// happen under s.mu, so two Acquires cannot both squeeze past a
+			// limit of 1.
+			if limit := e.MaxInflight; limit > 0 {
+				if inflight := rt.Inflight(); inflight >= int64(limit) {
+					s.mu.Unlock()
+					return nil, &BusyError{Entry: e.ID, Inflight: inflight, Limit: limit}
+				}
+			}
 			rt.IncInflight()
 			s.mu.Unlock()
 			return rt, nil
@@ -157,8 +183,14 @@ func (s *Scheduler) Acquire(ctx context.Context, e *config.Entry) (*runtime.Runt
 	}
 }
 
-// Ensure warms an entry without holding a request slot.
+// Ensure warms an entry without holding a request slot. An entry that is
+// already ready needs no warm-up: return at once even if it is busy serving
+// requests (Ensure must never be turned away by the busy admission check).
 func (s *Scheduler) Ensure(ctx context.Context, e *config.Entry) error {
+	if rt := s.sup.Get(e.ID); rt != nil && rt.State() == runtime.StateReady {
+		rt.Touch()
+		return nil
+	}
 	rt, err := s.Acquire(ctx, e)
 	if err != nil {
 		return err

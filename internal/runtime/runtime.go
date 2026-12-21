@@ -178,6 +178,10 @@ type Snapshot struct {
 	StartedAt time.Time `json:"started_at"`
 	LastUsed  time.Time `json:"last_used"`
 	Inflight  int64     `json:"inflight"`
+	// MaxInflight is the entry's admission cap (0 = unlimited); Busy is true
+	// when the cap is reached, i.e. the next request will get 503 deck_busy.
+	MaxInflight int  `json:"max_inflight"`
+	Busy        bool `json:"busy"`
 
 	CurRSSKB  int64 `json:"cur_rss_kb"`
 	PeakRSSKB int64 `json:"peak_rss_kb"`
@@ -194,7 +198,7 @@ type Snapshot struct {
 func (rt *Runtime) Snapshot(defTTL int) Snapshot {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	return Snapshot{
+	snap := Snapshot{
 		ID:              rt.Entry.ID,
 		Name:            rt.Entry.DisplayName(),
 		Script:          rt.Entry.Script,
@@ -213,10 +217,11 @@ func (rt *Runtime) Snapshot(defTTL int) Snapshot {
 		Tier:            rt.Entry.TierOr(),
 		EvictAfterIdleS: rt.Entry.EvictAfterIdleS,
 
-		PID:       rt.pid,
-		StartedAt: rt.startedAt,
-		LastUsed:  rt.lastUsed,
-		Inflight:  rt.inflight.Load(),
+		PID:         rt.pid,
+		StartedAt:   rt.startedAt,
+		LastUsed:    rt.lastUsed,
+		Inflight:    rt.inflight.Load(),
+		MaxInflight: rt.Entry.MaxInflight,
 
 		CurRSSKB:  rt.curRSS.Load(),
 		PeakRSSKB: rt.peakRSS.Load(),
@@ -229,4 +234,8 @@ func (rt *Runtime) Snapshot(defTTL int) Snapshot {
 		LastErr: rt.lastErr,
 		LogPath: rt.logPath,
 	}
+	if snap.MaxInflight > 0 && snap.Inflight >= int64(snap.MaxInflight) {
+		snap.Busy = true
+	}
+	return snap
 }

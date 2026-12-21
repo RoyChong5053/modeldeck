@@ -96,8 +96,16 @@ type Entry struct {
 	Evictable     *bool     `yaml:"evictable,omitempty"`
 	EvictOthers   *bool     `yaml:"evict_others,omitempty"`
 	OnNoFit       string    `yaml:"on_no_fit,omitempty"`
-	Pinned        bool      `yaml:"pinned,omitempty"`
-	Priority      int       `yaml:"priority,omitempty"`
+	// MaxInflight caps how many requests may be forwarded to this entry's
+	// model server at the same time. 0 = unlimited (legacy behaviour). Set it
+	// to 1 for a serial llama.cpp server: a request that arrives while the
+	// server is busy is then answered immediately with 503 + Retry-After +
+	// code "deck_busy" instead of queueing inside the model server until the
+	// caller (one-api) times out. one-api treats "deck_busy" as a capacity
+	// signal and fails over to another channel without penalizing this one.
+	MaxInflight int  `yaml:"max_inflight,omitempty"`
+	Pinned      bool `yaml:"pinned,omitempty"`
+	Priority    int  `yaml:"priority,omitempty"`
 	// Tier separates the workloads that own the GPU (primary, typically the
 	// LLM) from the ones that use whatever VRAM is left (secondary: TTS,
 	// embedding, reranker). A secondary request never evicts a primary entry
@@ -350,6 +358,9 @@ func (c *Config) Validate() error {
 		}
 		if e.EvictAfterIdleS < 0 {
 			return fmt.Errorf("entry %q: evict_after_idle_s must be >= 0", e.ID)
+		}
+		if e.MaxInflight < 0 {
+			return fmt.Errorf("entry %q: max_inflight must be >= 0", e.ID)
 		}
 		models := append([]string{e.ID}, e.Aliases...)
 		for _, m := range models {
