@@ -387,14 +387,20 @@ func (s *Scheduler) planLocked(e *config.Entry) ([]occupant, bool, string) {
 	occ := s.occupantsLocked()
 	lv, lr := s.learned(e)
 	rt := s.sup.Get(e.ID)
+	// A previous generation that died abnormally (StateFailed: CUDA OOM
+	// mid-load or mid-decode, aborted, spawn error) marks this entry for the
+	// crash-aware clear-way in planForLocked. The state persists until the
+	// next Start flips it to starting, so every retry plan sees it.
+	prevFailed := rt != nil && rt.State() == runtime.StateFailed
 	return s.planForLocked(e, occ, s.sup.GPU(), runtime.MemAvailableMB(), runtime.MemTotalMB(),
-		entryVRAM(e, rt, lv), entryRAM(e, rt, lr))
+		entryVRAM(e, rt, lv), entryRAM(e, rt, lr), prevFailed)
 }
 
 // planForLocked is the decision core of planLocked with every input passed
 // in, so tests can drive it without a live supervisor or host telemetry.
+// prevFailed reports that the entry's previous generation died abnormally.
 func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.GPUStats,
-	memAvailMB, memTotalMB int64, ev, er int64,
+	memAvailMB, memTotalMB int64, ev, er int64, prevFailed bool,
 ) ([]occupant, bool, string) {
 	victim := map[string]bool{}
 	add := func(o occupant) {
@@ -427,6 +433,24 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 	// this, an unknown request sees budget 0 (entryVRAM = 0) and evicts
 	// nobody, then OOMs mid-load.
 	if e.Placement == "gpu" && gpu.OK && ev == 0 {
+		for _, o := range occ {
+			if o.entry.Placement == "gpu" && canEvictFor(e, o) {
+				victim[o.id] = true
+			}
+		}
+	}
+	// Crash-aware clear-way: a GPU entry whose previous generation died
+	// abnormally must not retry into the same cohabitation trap. The
+	// 2026-12-21 incident: rp-lora's measured idle footprint fit the budget
+	// beside two idle GPU secondaries, yet a long-prompt decode needs
+	// transient compute memory (cublas workspace, graph buffers) that the
+	// idle measurement does not show; it OOMed three times in a row, each
+	// retry passing the same budget and sharing the card the same way. A
+	// measured footprint (ev > 0) does not exempt a crashed entry: every
+	// idle evictable GPU occupant is released, exactly like the first-run
+	// rule above. Busy occupants are still spared — the request queues until
+	// their computation finishes, so nothing is killed mid-flight.
+	if e.Placement == "gpu" && gpu.OK && prevFailed {
 		for _, o := range occ {
 			if o.entry.Placement == "gpu" && canEvictFor(e, o) {
 				victim[o.id] = true
@@ -579,8 +603,22 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 	// Entries that declare VRAM — including CUDA low-vram entries with a
 	// small measured footprint — still go through the VRAM check.
 	needsV := ev > 0 || e.Placement == "gpu"
+	// Secondary headroom floor: a secondary GPU entry must not consume the
+	// last of the card. Secondaries (embedding, reranking, TTS, …) usually
+	// have a fallback channel elsewhere in one-api, so refusing one when the
+	// card is tight is cheap; leaving a resident primary with no decode-time
+	// headroom is not — its next long prompt would OOM mid-stream. When the
+	// floor cannot be met, the request is refused (on_no_fit) and the caller
+	// falls back instead of setting a trap. Primaries are never bound by it,
+	// and without free-memory telemetry there is nothing to measure the
+	// floor against, so the rule stays out of legacy mode.
+	needV := ev
+	if needsV && useV && freeV && e.Placement == "gpu" && e.IsSecondary() &&
+		s.cfg.Budgets.SecondaryMinFreeMB > 0 {
+		needV += int64(s.cfg.Budgets.SecondaryMinFreeMB)
+	}
 
-	for (needsV && useV && ev > availV) || (useR && er > availR) {
+	for (needsV && useV && needV > availV) || (useR && er > availR) {
 		cand, found := s.pickVictim(occ, victim, e)
 		if !found {
 			if ev == 0 && e.Placement == "gpu" {
@@ -591,8 +629,12 @@ func (s *Scheduler) planForLocked(e *config.Entry, occ []occupant, gpu runtime.G
 			// like a VRAM problem when the RAM budget (fed by a phantom
 			// VmRSS peak) was the one refusing the start.
 			var short []string
-			if needsV && useV && ev > availV {
-				short = append(short, fmt.Sprintf("VRAM: need %dMB, avail %dMB", ev, availV))
+			if needsV && useV && needV > availV {
+				if needV > ev {
+					short = append(short, fmt.Sprintf("VRAM: need %dMB (incl %dMB secondary headroom floor), avail %dMB", needV, needV-ev, availV))
+				} else {
+					short = append(short, fmt.Sprintf("VRAM: need %dMB, avail %dMB", ev, availV))
+				}
 			}
 			if useR && er > availR {
 				short = append(short, fmt.Sprintf("RAM: need %dMB, avail %dMB", er, availR))

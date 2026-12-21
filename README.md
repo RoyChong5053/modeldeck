@@ -204,7 +204,13 @@ Three layers, all UI/API-configurable:
    the way**: every idle evictable GPU occupant is released so it can load
    onto an empty card, and its real footprint is recorded for next time. If
    the card is not comfortably free after clearing, the start is refused
-   (queued or rejected per `on_no_fit`) instead of gambled.
+   (queued or rejected per `on_no_fit`) instead of gambled. The same
+   clear-way applies to a **crash retry**: an entry whose previous
+   generation died abnormally (`failed` state — OOM mid-load or mid-decode,
+   aborted, spawn error) clears the idle GPU occupants too, even with a
+   measured footprint. The idle measurement does not include decode-time
+   transient compute memory (cuBLAS workspace, graph buffers), so a retry
+   that cohabits the same way would repeat the same OOM.
 3. **Soft — preferences.** `priority` (lower evicted first), `pinned` (kept warm: not
    unloaded while idle, but released when a request needs the room), `evictable`
    (`false` = never evicted), `together_with`, `tier` (`primary` / `secondary`).
@@ -218,6 +224,12 @@ behaviour.
 - A **secondary** request (TTS, embedding, reranker, …) may use any VRAM that fits, and
   can coexist with a resident primary model. It **never evicts a resident primary** unless
   that primary explicitly sets `evict_after_idle_s` and has been idle that long.
+- A secondary GPU entry must also leave `budgets.secondary_min_free_mb` (default 600MB)
+  of VRAM free after it starts — the decode-time headroom a resident primary needs for
+  long prompts. When the floor cannot be met the secondary is refused (`503` with
+  `on_no_fit: reject`) and one-api falls back to another channel; a refused secondary is
+  cheap because secondaries usually have a fallback, while a starved primary is not.
+  Primaries are never bound by the floor.
 - A **primary** request (the LLM) may evict idle secondary entries first, then idle
   primaries as before.
 - Secondary GPU entries should set `on_no_fit: reject` so a VRAM shortage returns `503`

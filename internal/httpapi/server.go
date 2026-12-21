@@ -210,6 +210,7 @@ func (s *Server) statusPayload(remoteAddr string) map[string]any {
 		"on_no_fit":             s.cfg.Budgets.OnNoFit,
 		"queue_timeout":         s.cfg.Budgets.QueueTimeoutS,
 		"ttl_default":           s.cfg.Budgets.TTLDefaultS,
+		"secondary_min_free_mb": s.cfg.Budgets.SecondaryMinFreeMB,
 		"serialize_unknown_gpu": s.cfg.Budgets.SerializeUnknownGPUOn(),
 	}
 	payload["listen"] = s.cfg.Server.Listen

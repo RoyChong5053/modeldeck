@@ -44,6 +44,15 @@ type Budgets struct {
 	QueueTimeoutS int    `yaml:"queue_timeout"`
 	TTLDefaultS   int    `yaml:"ttl_default"`
 
+	// SecondaryMinFreeMB is the VRAM headroom a secondary GPU entry must
+	// leave free after it starts (default 600MB, 0 = use the default).
+	// Secondaries (embedding, reranking, TTS, …) usually have a fallback
+	// channel in one-api, so refusing one when the card gets tight is cheap;
+	// starving a resident primary of decode-time headroom is not. The floor
+	// only applies when free-memory telemetry is available; primaries are
+	// never bound by it.
+	SecondaryMinFreeMB int `yaml:"secondary_min_free_mb"`
+
 	// SerializeUnknownGPU keeps two GPU entries whose memory has not been
 	// measured from starting together (safety default: true).
 	SerializeUnknownGPU *bool `yaml:"serialize_unknown_gpu,omitempty"`
@@ -267,6 +276,9 @@ func (c *Config) Normalize() {
 	if c.Budgets.TTLDefaultS == 0 {
 		c.Budgets.TTLDefaultS = 300
 	}
+	if c.Budgets.SecondaryMinFreeMB == 0 {
+		c.Budgets.SecondaryMinFreeMB = 600
+	}
 	for _, e := range c.Entries {
 		e.Normalize()
 	}
@@ -377,6 +389,9 @@ func (c *Config) Validate() error {
 	case "queue", "reject":
 	default:
 		return fmt.Errorf("budgets.on_no_fit must be queue or reject, got %q", c.Budgets.OnNoFit)
+	}
+	if c.Budgets.SecondaryMinFreeMB < 0 {
+		return fmt.Errorf("budgets.secondary_min_free_mb must be >= 0 (0 = default %d)", 600)
 	}
 	return nil
 }

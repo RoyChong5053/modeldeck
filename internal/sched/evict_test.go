@@ -43,7 +43,7 @@ func TestUnknownGPURequestEvictsIdleGPUOccupants(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 6400, UsedMB: 1788}
 
 	victims, ok, msg := s.planForLocked(&config.Entry{ID: "qwen4", Placement: "gpu"},
-		occ, gpu, 30000, 32000, 0, 0)
+		occ, gpu, 30000, 32000, 0, 0, false)
 	if !ok {
 		t.Fatalf("unknown-VRAM request must be allowed to clear the way, got no_fit: %s", msg)
 	}
@@ -74,7 +74,7 @@ func TestUnknownGPURequestSparesBusyOccupant(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 6400, UsedMB: 1788}
 
 	victims, ok, msg := s.planForLocked(&config.Entry{ID: "qwen4", Placement: "gpu"},
-		occ, gpu, 30000, 32000, 0, 0)
+		occ, gpu, 30000, 32000, 0, 0, false)
 	if !ok {
 		t.Fatalf("expected start to proceed, got no_fit: %s", msg)
 	}
@@ -98,7 +98,7 @@ func TestUnknownGPURequestRefusedOnTightCard(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 900, UsedMB: 7288}
 
 	_, ok, msg := s.planForLocked(&config.Entry{ID: "qwen4", Placement: "gpu"},
-		occ, gpu, 30000, 32000, 0, 0)
+		occ, gpu, 30000, 32000, 0, 0, false)
 	if ok {
 		t.Fatal("unknown-VRAM load on a tight card must be refused, not started")
 	}
@@ -118,7 +118,7 @@ func TestDesktopWithinReserveDoesNotDoubleCharge(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7700, UsedMB: 488}
 	qwen4 := &config.Entry{ID: "qwen4", Placement: "gpu"} // learned 7214
 
-	if _, ok, msg := s.planForLocked(qwen4, nil, gpu, 30000, 32000, 7214, 0); !ok {
+	if _, ok, msg := s.planForLocked(qwen4, nil, gpu, 30000, 32000, 7214, 0, false); !ok {
 		t.Fatalf("desktop within reserve must not block the model: %s", msg)
 	}
 }
@@ -135,7 +135,7 @@ func TestDriverReservedGapIsNotExternalUsage(t *testing.T) {
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7353, UsedMB: 497}
 	qwen4 := &config.Entry{ID: "qwen4", Placement: "gpu"} // learned 7214
 
-	if _, ok, msg := s.planForLocked(qwen4, nil, gpu, 24581, 27735, 7214, 18102); !ok {
+	if _, ok, msg := s.planForLocked(qwen4, nil, gpu, 24581, 27735, 7214, 18102, false); !ok {
 		t.Fatalf("driver-reserved VRAM must not block a fitting model: %s", msg)
 	}
 }
@@ -157,7 +157,7 @@ func TestExternalOverageBeyondReserveRefuses(t *testing.T) {
 
 	// avail = 300 - (722-500) = 78 < 100, and the resident primary cannot be
 	// evicted by a secondary request: refuse instead of OOMing.
-	if _, ok, _ := s.planForLocked(rerank, occ, gpu, 30000, 32000, 100, 100); ok {
+	if _, ok, _ := s.planForLocked(rerank, occ, gpu, 30000, 32000, 100, 100, false); ok {
 		t.Fatal("external usage beyond the reserve must reduce availability")
 	}
 }
@@ -181,7 +181,7 @@ func TestFreeMemoryBudgetEvictsIdleSecondaryToFit(t *testing.T) {
 	newbie := &config.Entry{ID: "new-gpu", Placement: "gpu",
 		ManualRes: true, Resources: config.Resources{VRAMMB: 1600}}
 
-	victims, ok, msg := s.planForLocked(newbie, occ, gpu, 30000, 32000, 1600, 0)
+	victims, ok, msg := s.planForLocked(newbie, occ, gpu, 30000, 32000, 1600, 0, false)
 	if !ok {
 		t.Fatalf("expected eviction to make room, got no_fit: %s", msg)
 	}
@@ -204,14 +204,14 @@ func TestLegacyBudgetWithoutFreeTelemetry(t *testing.T) {
 		ManualRes: true, Resources: config.Resources{VRAMMB: 400}}
 
 	// 7166 + 400 ≤ 8188-500 = 7688: fits without eviction.
-	if _, ok, _ := s.planForLocked(newbie, occ, gpu, 30000, 32000, 400, 0); !ok {
+	if _, ok, _ := s.planForLocked(newbie, occ, gpu, 30000, 32000, 400, 0, false); !ok {
 		t.Fatal("legacy budget: 7566 ≤ 7688 should fit")
 	}
 	big := &config.Entry{ID: "big-gpu", Tier: "secondary", Placement: "gpu",
 		ManualRes: true, Resources: config.Resources{VRAMMB: 600}}
 	// 7166 + 600 > 7688: does not fit, and a secondary request may not
 	// evict the resident primary — must be refused.
-	if _, ok, _ := s.planForLocked(big, occ, gpu, 30000, 32000, 600, 0); ok {
+	if _, ok, _ := s.planForLocked(big, occ, gpu, 30000, 32000, 600, 0, false); ok {
 		t.Fatal("legacy budget: 7766 > 7688 should not fit")
 	}
 }
@@ -230,7 +230,7 @@ func TestNoFitMessageNamesShortRAMWithNumbers(t *testing.T) {
 	// avail = 23500 - 1735 = 21765 < 22909.
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7353, UsedMB: 497}
 
-	_, ok, msg := s.planForLocked(qwen4, nil, gpu, 23500, 27735, 7214, 22909)
+	_, ok, msg := s.planForLocked(qwen4, nil, gpu, 23500, 27735, 7214, 22909, false)
 	if ok {
 		t.Fatal("RAM-short request must be refused")
 	}
@@ -252,7 +252,7 @@ func TestNoFitMessageNamesShortVRAMWithNumbers(t *testing.T) {
 	// 7188MB held by non-deck usage: avail = 1000 - (7188-500) < 7214.
 	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 1000, UsedMB: 7188}
 
-	_, ok, msg := s.planForLocked(qwen4, nil, gpu, 24000, 27735, 7214, 1000)
+	_, ok, msg := s.planForLocked(qwen4, nil, gpu, 24000, 27735, 7214, 1000, false)
 	if ok {
 		t.Fatal("VRAM-short request must be refused")
 	}
@@ -321,5 +321,114 @@ func TestEntryVRAMPriority(t *testing.T) {
 	}
 	if got := entryVRAM(plain, nil, 0); got != 0 {
 		t.Fatalf("unknown entry stays 0, got %d", got)
+	}
+}
+
+// The 2026-12-21 incident: rp-lora's measured idle footprint (6838MB) fit
+// the free-memory budget beside two idle GPU secondaries, so nothing was
+// evicted — yet a long-prompt decode needs transient compute memory the idle
+// measurement does not show, and the process OOMed three times in a row,
+// each retry re-planning into the same cohabitation trap. A GPU entry whose
+// previous generation died abnormally must clear the way like a first run,
+// even with a measured footprint.
+func TestCrashedGPURetryClearsWay(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	embed := &config.Entry{ID: "jina-v5-embed", Tier: "secondary", Placement: "gpu"}
+	rerank := &config.Entry{ID: "jina-rerank", Tier: "secondary", Placement: "gpu"}
+	occ := []occupant{
+		gpuOcc("jina-v5-embed", embed, 278),
+		gpuOcc("jina-rerank", rerank, 222),
+	}
+	// Card with only the secondaries + a little desktop usage: the measured
+	// 6838MB request fits the budget without evicting anybody — the trap.
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7400, UsedMB: 788}
+	rp := &config.Entry{ID: "qwen4-35b-a3b-rp-lora", Placement: "gpu"}
+
+	// Without the crash mark the plan stays as before: budget passes, nobody
+	// is evicted (a clean request must not needlessly clear the card).
+	victims, ok, msg := s.planForLocked(rp, occ, gpu, 30000, 32000, 6838, 3500, false)
+	if !ok || len(victims) != 0 {
+		t.Fatalf("clean request beside idle secondaries must pass the budget, got ok=%v victims=%+v (%s)", ok, victims, msg)
+	}
+	// With the crash mark every idle evictable GPU occupant is released.
+	victims, ok, msg = s.planForLocked(rp, occ, gpu, 30000, 32000, 6838, 3500, true)
+	if !ok {
+		t.Fatalf("crashed retry must be allowed to clear the way, got no_fit: %s", msg)
+	}
+	got := map[string]bool{}
+	for _, v := range victims {
+		got[v.id] = true
+	}
+	if !got["jina-v5-embed"] || !got["jina-rerank"] {
+		t.Fatalf("crashed retry must evict the idle GPU cohabitants, got %v", got)
+	}
+}
+
+// Crash-aware clear-way still spares busy occupants: a secondary mid-chunk
+// is not killed, so nothing is lost mid-computation. The primary waits (the
+// request queues) until the occupant finishes, then evicts it.
+func TestCrashedGPURetrySparesBusyOccupant(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	tts := &config.Entry{ID: "kokoro-tts-cuda", Tier: "secondary", Placement: "gpu",
+		ManualRes: true, Resources: config.Resources{VRAMMB: 1200}}
+	embed := &config.Entry{ID: "embed", Tier: "secondary", Placement: "gpu"}
+	busy := gpuOcc("kokoro-tts-cuda", tts, 1200)
+	busy.idle = false // mid-chunk: must not be killed
+	occ := []occupant{busy, gpuOcc("embed", embed, 146)}
+	gpu := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 7000, UsedMB: 1588}
+	rp := &config.Entry{ID: "qwen4", Placement: "gpu"}
+
+	victims, ok, msg := s.planForLocked(rp, occ, gpu, 30000, 32000, 6838, 3500, true)
+	if !ok {
+		t.Fatalf("expected clear-way to proceed, got no_fit: %s", msg)
+	}
+	if len(victims) != 1 || victims[0].id != "embed" {
+		t.Fatalf("busy occupant must be spared and the idle embed evicted, got %+v", victims)
+	}
+}
+
+// The secondary headroom floor: a secondary GPU entry must leave at least
+// budgets.secondary_min_free_mb free after it starts, so a resident primary
+// keeps decode-time headroom. When the floor cannot be met the secondary is
+// refused (on_no_fit) and one-api falls back to another channel; a primary
+// with the same numbers is not bound by the floor, and a config without the
+// floor keeps the old behaviour.
+func TestSecondaryHeadroomFloor(t *testing.T) {
+	t.Parallel()
+
+	s := testScheduler()
+	s.cfg.Budgets.SecondaryMinFreeMB = 600
+	embed := &config.Entry{ID: "jina-v5-embed", Tier: "secondary", Placement: "gpu",
+		ManualRes: true, Resources: config.Resources{VRAMMB: 300}}
+	prim := &config.Entry{ID: "qwen4", Placement: "gpu"}
+	occ := []occupant{}
+
+	// 800MB free (desktop within reserve): the 300MB model fits, but only
+	// 500MB would remain — below the 600MB floor. Refuse, naming the floor.
+	tight := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 800, UsedMB: 300}
+	_, ok, msg := s.planForLocked(embed, occ, tight, 30000, 32000, 300, 512, false)
+	if ok {
+		t.Fatal("secondary must be refused when the headroom floor cannot be met")
+	}
+	if !strings.Contains(msg, "headroom floor") {
+		t.Fatalf("refusal must name the headroom floor, got %q", msg)
+	}
+	// A primary with the same numbers is not bound by the floor.
+	if _, ok, msg := s.planForLocked(prim, occ, tight, 30000, 32000, 300, 512, false); !ok {
+		t.Fatalf("primary must not be bound by the secondary headroom floor: %s", msg)
+	}
+	// 1200MB free: 300 + 600 ≤ 1200 → the secondary starts, no eviction.
+	roomy := runtime.GPUStats{OK: true, TotalMB: 8188, FreeMB: 1200, UsedMB: 300}
+	if _, ok, msg := s.planForLocked(embed, occ, roomy, 30000, 32000, 300, 512, false); !ok {
+		t.Fatalf("secondary must start when the floor is met: %s", msg)
+	}
+	// Without the floor configured, the old behaviour applies: 300 fits 800.
+	s2 := testScheduler()
+	if _, ok, _ := s2.planForLocked(embed, occ, tight, 30000, 32000, 300, 512, false); !ok {
+		t.Fatal("floor unset: 300MB secondary must fit 800MB free as before")
 	}
 }
