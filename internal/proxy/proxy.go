@@ -92,6 +92,7 @@ var standardPOST = map[string]bool{
 	"/rerank":                  true,
 	"/v1/audio/speech":         true,
 	"/v1/audio/transcriptions": true,
+	"/v1/ffmpeg":               true,
 	"/v1/images/generations":   true,
 	"/sdapi/v1/txt2img":        true,
 	"/sdapi/v1/img2img":        true,
